@@ -1,0 +1,103 @@
+# claude-skills
+
+A Git-backed home for your [Claude Code](https://claude.com/claude-code) skills, plus the small amount of infrastructure that makes them pleasant to use across several machines:
+
+- **Verified sync.** Every machine pulls the repo and links its skills into `~/.claude/skills/`. An update is applied only if every new commit is SSH-signed by a key *that machine* trusts. Anything else is refused and the last good version stays in place.
+- **Persistent conversations.** On a server you SSH into, every Claude conversation runs in its own named window of one tmux session with Remote Control on. They survive dropped connections, show up in the Claude apps, and can be restored after a reboot.
+- **Parallel work.** Several conversations per project, and git worktrees when they edit the same repository.
+
+Plain bash and Python 3, no dependencies beyond git, tmux and the Claude CLI. Runs on macOS and Linux and never needs sudo.
+
+## Contents
+
+| Path | What |
+|---|---|
+| `skills/own/` | Skills written for this repo. |
+| `skills/adapted/` | Skills derived from others' work. Each has an `UPSTREAM.md` with source, commit, license and changes. |
+| `bin/` | `skill-sync`, `claude-sessions`, `bootstrap`; linked into `~/.local/bin`. |
+| `config/settings.managed.json` | The only Claude settings sync manages: one SessionStart hook. |
+| `shell/` | Shared tmux settings and an opt-in, guarded SSH auto-attach. |
+| `systemd/` | The Linux sync timer. |
+| `external/` | Pinned third-party sources (`manifest.json`) and their licenses. |
+| `docs/` | Guides for everything below. |
+| `tests/` | Offline test suites, each sealed in a sandbox (`tests/lib/isolate.sh`) that can't reach real tmux, Claude, systemd or the network. Run `tests/run.sh`. |
+
+## Skills
+
+| Skill | Use |
+|---|---|
+| `/spawn <project>` | Start another conversation in its own tmux window, Remote Control on. `-w <name>` for a git worktree. Not the built-in `/new`, which clears the current conversation. |
+| `sessions` | List, attach, resume, fork, close and restore conversations (`claude-sessions`). |
+| `/move-chat` | Move the current conversation into the shared tmux session. |
+| `skill-sync` | Sync status, troubleshooting, publishing a new skill. |
+| `/status-report` | A running status page with numbered questions for the user. |
+| `/build-order` | Turn a plan into dependency-aware tickets, waves and a critical path. |
+| `/research-spike` | Scope, research and plan large work before building it. |
+
+## Quick start
+
+1. **Get your own copy.** Fork this repo, or start a fresh history from it (see "Using this repo yourself" below). Sync only trusts commits signed by your own keys.
+2. **Clone it** to `~/projects/claude-skills`. Other paths work too, because everything is found relative to the checkout.
+3. **Create a signing key and trust list** for each machine ([docs/SIGNING.md](docs/SIGNING.md)).
+4. **Bootstrap** ([docs/BOOTSTRAP.md](docs/BOOTSTRAP.md)):
+   ```
+   ~/projects/claude-skills/bin/bootstrap                 # laptop
+   ~/projects/claude-skills/bin/bootstrap --auto-attach   # server you SSH into
+   ```
+5. **Start conversations** with `/spawn <project>` and manage them with `claude-sessions` ([docs/SESSIONS.md](docs/SESSIONS.md)).
+
+## Using this repo yourself
+
+Commit signatures tie every machine to the keys its owner trusts, so a copy of this repo needs a history signed by you:
+
+```
+git clone https://github.com/carmensea/claude-skills ~/projects/claude-skills
+cd ~/projects/claude-skills && rm -rf .git && git init -b main
+# create your key and ~/.config/claude-skills/allowed_signers first (docs/SIGNING.md)
+git add -A
+git -c gpg.format=ssh -c user.signingkey=$HOME/.ssh/claude-skills-signing.pub commit -S -m "Initial import"
+git remote add origin git@github.com:<you>/claude-skills.git && git push -u origin main
+```
+
+Then personalize it: edit or remove skills, and set machine-specific options in `~/.config/claude-skills/config`, which isn't in the repo. To take later improvements from upstream, review the diff and re-commit it yourself, signed.
+
+## How it fits together
+
+```
+ GitHub (main) ──fetch──▶ skill-sync ──verify every new commit against
+                             │          ~/.config/claude-skills/allowed_signers
+                             │          (not in the repo) ── fail ──▶ stay on last good
+                             ▼ ok
+         fast-forward ▶ link skills/*  ▶ ~/.claude/skills/<name>
+                        link bin/*     ▶ ~/.local/bin/
+                        merge hook     ▶ ~/.claude/settings.json (backup first)
+ triggers: SessionStart hook (every machine), systemd timer every 15 min (Linux), by hand
+```
+
+## Documentation
+
+| Guide | Covers |
+|---|---|
+| [BOOTSTRAP](docs/BOOTSTRAP.md) | Setting up a new machine; machine-local config files |
+| [SIGNING](docs/SIGNING.md) | Signing keys, trust lists, rotating and revoking keys |
+| [SKILL-SYNC](docs/SKILL-SYNC.md) | What sync does and never does, commands, troubleshooting |
+| [SESSIONS](docs/SESSIONS.md) | tmux, attaching and detaching, resuming, recovering after a reboot, phones and tablets |
+| [WORKTREES](docs/WORKTREES.md) | Several agents working on one repository |
+| [EXTERNAL](docs/EXTERNAL.md) | Third-party skills, plugins and pins |
+| [DASHBOARD-FEED](docs/DASHBOARD-FEED.md) | A sanitized JSON feed of conversations for a dashboard |
+| [SECURITY](docs/SECURITY.md) | Threat model and controls |
+| [ROLLBACK](docs/ROLLBACK.md) | Undoing any part of it |
+
+## Adding a skill
+
+1. Create `skills/own/<name>/SKILL.md` with `name` and `description` front matter. If it is derived from someone else's work, put it in `skills/adapted/<name>/` with an `UPSTREAM.md`, copy the license into `external/licenses/`, and add an entry to `external/manifest.json`.
+2. Run `tests/run.sh`, commit (signed automatically) and push to `main`.
+3. Every machine links it at its next session start, or within 15 minutes on Linux. It loads in the next conversation.
+
+## Requirements
+
+git 2.34+ (SSH signatures), Python 3.8+, OpenSSH `ssh-keygen`, tmux 3.0+ for the session tools, and the Claude Code CLI. On Linux, systemd user services are needed for the timer, which is optional.
+
+## Credits and license
+
+MIT, see [LICENSE](LICENSE). Several skills are adapted from [its-everdred/skills](https://github.com/its-everdred/skills) (MIT). Each adapted skill's `UPSTREAM.md` records what it came from and what changed, and the upstream license texts are in `external/licenses/`.

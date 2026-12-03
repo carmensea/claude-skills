@@ -1,0 +1,877 @@
+#!/usr/bin/env python3
+"""claude-sessions: Claude Code conversations as windows of one shared tmux session.
+
+Usage:
+  claude-sessions list [--all] [--json]          conversations, their folders, tmux windows and session IDs
+  claude-sessions spawn <project|path> [options] [-- CLAUDE_ARGS...]
+        -n NAME        window and conversation name (default: the project's folder name)
+        -w [NAME]      start in a new git worktree (Claude's own --worktree)
+        --create       create the folder first (only under your home folder)
+        --trust        answer the folder-trust prompt for a folder Claude has not seen
+        --no-rc        leave Remote Control off (on by default)
+        --dry-run      show what would happen
+  claude-sessions attach [TARGET]                open the shared session (at TARGET's window)
+  claude-sessions resume TARGET [--fork] [--no-rc]
+                                                 reopen a stopped conversation in a new window
+  claude-sessions close TARGET [--yes] [--force] [--keep-window]
+                                                 end a conversation with /exit and close its window
+                                                 (the transcript is kept; resume reopens it)
+  claude-sessions adopt TMUX_TARGET [-n NAME]    move a running window into the shared session (no restart)
+  claude-sessions move [--restart] [--yes]       move the calling conversation into the shared session
+  claude-sessions restore [--dry-run]            after a reboot: reopen every registered conversation
+  claude-sessions forget TARGET                  drop a conversation from the registry
+  claude-sessions feed [--out FILE]              sanitized read-only JSON for dashboards
+
+TARGET is a window name, a tmux window id (@3), a session ID or its first characters, or a conversation name.
+Settings live in ~/.config/claude-skills/config (KEY=VALUE: tmux_session, spawn_roots, machine_label)
+and ~/.config/claude-skills/projects ("name /path" aliases). See docs/SESSIONS.md.
+Never passes permission flags of its own; anything after `--` is passed to claude as given.
+"""
+import fcntl
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import uuid
+
+HOME = os.path.expanduser("~")
+CONF_DIR = os.environ.get("CLAUDE_SKILLS_CONFIG", os.path.join(HOME, ".config", "claude-skills"))
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local", "state")), "claude-sessions")
+REGISTRY = os.path.join(STATE_DIR, "registry.json")
+CLAUDE_DIR = os.environ.get("CLAUDE_CONFIG_DIR", os.path.join(HOME, ".claude"))
+CLAUDE_JSON = os.path.join(HOME, ".claude.json")
+CLAUDE_BIN = os.environ.get("CLAUDE_BIN", "claude")
+URL_RE = re.compile(r"https://claude\.ai/code/session_[A-Za-z0-9_-]+")
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def die(msg, code=1):
+    print("claude-sessions: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def load_config():
+    cfg = {"tmux_session": "claude", "spawn_roots": "~/projects:~/code:~/src:~/experiments",
+           "machine_label": socket.gethostname().split(".")[0].lower()}
+    path = os.path.join(CONF_DIR, "config")
+    if os.path.exists(path):
+        for line in open(path):
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                cfg[k.strip()] = v.strip().strip('"').strip("'")
+    cfg["tmux_session"] = os.environ.get("CLAUDE_TMUX_SESSION", cfg["tmux_session"])
+    return cfg
+
+
+CFG = load_config()
+SESSION = CFG["tmux_session"]
+
+
+# ---------------------------------------------------------------- helpers
+def run(args, check=False, timeout=30):
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+        if check:
+            die("%s failed: %s" % (args[0], e))
+        return subprocess.CompletedProcess(args, 127, "", str(e))
+    if check and p.returncode != 0:
+        die("%s failed: %s" % (" ".join(args[:3]), p.stderr.strip()))
+    return p
+
+
+def tmux(*args, check=False):
+    return run(["tmux", *args], check=check)
+
+
+def need_tmux():
+    if not shutil.which("tmux"):
+        die("tmux is not installed")
+
+
+def has_session():
+    return tmux("has-session", "-t", "=" + SESSION).returncode == 0
+
+
+def ppid_of(pid):
+    try:
+        data = open("/proc/%d/stat" % pid).read()
+        return int(data.rsplit(")", 1)[1].split()[1])
+    except OSError:
+        pass
+    except (IndexError, ValueError):
+        return 0
+    p = run(["ps", "-o", "ppid=", "-p", str(pid)])
+    try:
+        return int(p.stdout.strip())
+    except ValueError:
+        return 0
+
+
+def alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def panes():
+    p = tmux("list-panes", "-a", "-F",
+             "#{pane_pid}\t#{pane_id}\t#{session_name}\t#{window_id}\t#{window_index}\t#{window_name}\t#{session_attached}")
+    out = {}
+    for line in p.stdout.splitlines():
+        f = line.split("\t")
+        if len(f) == 7:
+            out[int(f[0])] = {"pane": f[1], "session": f[2], "window_id": f[3], "index": f[4],
+                              "window": f[5], "attached": f[6] != "0"}
+    return out
+
+
+def pane_for_pid(pid, pane_map):
+    seen = 0
+    while pid and pid > 1 and seen < 64:
+        if pid in pane_map:
+            return pane_map[pid]
+        pid = ppid_of(pid)
+        seen += 1
+    return None
+
+
+def live_sessions():
+    """Running conversations: Claude's own list, else its session files."""
+    p = run([CLAUDE_BIN, "agents", "--json"], timeout=20)
+    items = []
+    if p.returncode == 0:
+        try:
+            items = json.loads(p.stdout)
+        except ValueError:
+            items = []
+    if not items:
+        for f in glob.glob(os.path.join(CLAUDE_DIR, "sessions", "*.json")):
+            try:
+                d = json.load(open(f))
+            except (OSError, ValueError):
+                continue
+            if alive(d.get("pid")):
+                items.append(d)
+    pm = panes()
+    for it in items:
+        it["tmux"] = pane_for_pid(int(it.get("pid") or 0), pm)
+    return items
+
+
+# ---------------------------------------------------------------- registry
+class Registry:
+    def __enter__(self):
+        os.makedirs(STATE_DIR, exist_ok=True)
+        self.lockf = open(REGISTRY + ".lock", "w")
+        fcntl.flock(self.lockf, fcntl.LOCK_EX)
+        try:
+            self.data = json.load(open(REGISTRY))
+        except (OSError, ValueError):
+            self.data = {"sessions": {}}
+        return self
+
+    def save(self):
+        tmp = REGISTRY + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.data, f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp, REGISTRY)
+
+    def __exit__(self, *a):
+        fcntl.flock(self.lockf, fcntl.LOCK_UN)
+        self.lockf.close()
+
+
+def registry():
+    with Registry() as r:
+        return r.data["sessions"]
+
+
+def register(sid, **fields):
+    with Registry() as r:
+        e = r.data["sessions"].setdefault(sid, {"session_id": sid, "created": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
+        for k, v in fields.items():
+            if v is None:
+                e.pop(k, None)
+            else:
+                e[k] = v
+        r.save()
+
+
+# ---------------------------------------------------------------- targets
+def find_target(target, want_live=False):
+    """Return (session_id or None, live entry or None, registry entry or None)."""
+    lives = live_sessions()
+    reg = registry()
+    t = target.lower()
+
+    def match_live(it):
+        tm = it.get("tmux") or {}
+        return (t == str(it.get("sessionId", "")).lower() or (len(t) >= 4 and str(it.get("sessionId", "")).lower().startswith(t))
+                or t == str(it.get("name", "")).lower() or t == str(it.get("name", "")).lower().split(" · ")[-1]
+                or t == tm.get("window", "").lower()
+                or t == tm.get("window_id", "") or t == "%s:%s" % (tm.get("session", ""), tm.get("index", "")))
+    hits = [it for it in lives if match_live(it)]
+    if len(hits) > 1:
+        # prefer an exact window name in the shared session, then an exact session ID
+        narrowed = [h for h in hits if (h.get("tmux") or {}).get("session") == SESSION and (h.get("tmux") or {}).get("window", "").lower() == t]
+        narrowed = narrowed or [h for h in hits if str(h.get("sessionId", "")).lower() == t]
+        if len(narrowed) == 1:
+            hits = narrowed
+    if len(hits) > 1:
+        die("'%s' matches several running conversations: %s" % (target, ", ".join(h.get("name") or h["sessionId"][:8] for h in hits)))
+    if hits:
+        sid = hits[0]["sessionId"]
+        return sid, hits[0], reg.get(sid)
+    rh = [e for sid, e in reg.items() if t == sid or (len(t) >= 4 and sid.startswith(t))
+          or t == str(e.get("window_name", "")).lower() or t == str(e.get("label", "")).lower()
+          or t == str(e.get("label", "")).lower().split(" · ")[-1]]
+    if len(rh) > 1:
+        rh = [e for e in rh if not e.get("closed")] or rh
+    if len(rh) > 1:
+        die("'%s' matches several registered conversations: %s" % (target, ", ".join(e["session_id"][:8] for e in rh)))
+    if rh:
+        return rh[0]["session_id"], None, rh[0]
+    if want_live:
+        return None, None, None
+    # a bare session ID that only exists as a transcript
+    files = glob.glob(os.path.join(CLAUDE_DIR, "projects", "*", t + "*.jsonl")) if len(t) >= 4 and re.match(r"^[0-9a-f-]+$", t) else []
+    ids = sorted({os.path.basename(f)[:-6] for f in files})
+    if len(ids) == 1:
+        return ids[0], None, None
+    if len(ids) > 1:
+        die("'%s' matches several transcripts: %s" % (target, ", ".join(i[:8] for i in ids)))
+    return None, None, None
+
+
+def transcript_cwd(sid):
+    for f in glob.glob(os.path.join(CLAUDE_DIR, "projects", "*", sid + ".jsonl")):
+        try:
+            with open(f) as fh:
+                for i, line in enumerate(fh):
+                    if i > 400:
+                        break
+                    try:
+                        cwd = json.loads(line).get("cwd")
+                    except ValueError:
+                        continue
+                    if cwd:
+                        return cwd
+        except OSError:
+            pass
+    return None
+
+
+# ---------------------------------------------------------------- project discovery
+def expand(p):
+    return os.path.abspath(os.path.expanduser(p))
+
+
+def repo_root(path):
+    d = path
+    while d and d != "/":
+        if os.path.exists(os.path.join(d, ".git")):
+            return d
+        d = os.path.dirname(d)
+    return None
+
+
+def known_folders():
+    folders = set()
+    try:
+        folders.update(json.load(open(CLAUDE_JSON)).get("projects", {}).keys())
+    except (OSError, ValueError):
+        pass
+    for f in glob.glob(os.path.join(CLAUDE_DIR, "sessions", "*.json")):
+        try:
+            folders.add(json.load(open(f)).get("cwd") or "")
+        except (OSError, ValueError):
+            pass
+    for e in registry().values():
+        folders.add(e.get("dir") or "")
+    return {f for f in folders if f and os.path.isdir(f)}
+
+
+def resolve_project(arg, create=False, dry=False):
+    pathlike = "/" in arg or arg.startswith(("~", "."))
+    if pathlike:
+        path = expand(arg)
+        if not os.path.exists(path):
+            if not create:
+                die("%s does not exist. Add --create to make it (only under %s)." % (path, HOME))
+            if not (path + "/").startswith(HOME + "/") or path == HOME:
+                die("--create only makes folders inside %s" % HOME)
+            if not os.path.isdir(os.path.dirname(path)):
+                die("the parent folder %s does not exist" % os.path.dirname(path))
+            if dry:
+                print("would create %s" % path)
+                return path
+            os.mkdir(path)
+            print("created %s" % path)
+        return os.path.realpath(path)
+    if create:
+        die("--create needs a path, for example ~/experiments/%s" % arg)
+    name = arg.lower()
+    # 1. aliases
+    alias_file = os.path.join(CONF_DIR, "projects")
+    if os.path.exists(alias_file):
+        for line in open(alias_file):
+            parts = line.split(None, 1)
+            if len(parts) == 2 and not parts[0].startswith("#") and parts[0].lower() == name:
+                return os.path.realpath(expand(parts[1].strip()))
+    # 2. roots (probe directly: a root may be traversable but not listable), one and two levels down
+    cands = set()
+    for root in CFG["spawn_roots"].split(":"):
+        root = expand(root)
+        if not os.path.isdir(root):
+            continue
+        for p in (os.path.join(root, arg), os.path.join(root, name)):
+            if os.path.isdir(p):
+                cands.add(os.path.realpath(p))
+        try:
+            for e in os.listdir(root):
+                full = os.path.join(root, e)
+                if e.lower() == name and os.path.isdir(full):
+                    cands.add(os.path.realpath(full))
+                elif os.path.isdir(full) and not e.startswith("."):
+                    try:
+                        for e2 in os.listdir(full):
+                            if e2.lower() == name and os.path.isdir(os.path.join(full, e2)):
+                                cands.add(os.path.realpath(os.path.join(full, e2)))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    # 3. folders Claude has worked in
+    for f in known_folders():
+        if os.path.basename(f.rstrip("/")).lower() == name:
+            cands.add(os.path.realpath(f))
+    if not cands:
+        die("no project called '%s' found in %s or in past conversations. Give a path instead, "
+            "or add an alias to %s" % (arg, CFG["spawn_roots"], alias_file))
+    if len(cands) > 1:
+        exact = {c for c in cands if os.path.basename(c) == arg}
+        if len(exact) == 1:
+            cands = exact
+    if len(cands) > 1:
+        # a folder inside another candidate's repository loses to that repository's root
+        roots = {c for c in cands if repo_root(c) == c}
+        outer = {c for c in cands if not any(c != r and c.startswith(r + "/") for r in roots)}
+        if outer:
+            cands = outer
+    if len(cands) > 1:
+        die("'%s' matches several folders; use a path or an alias:\n  %s" % (arg, "\n  ".join(sorted(cands))))
+    return cands.pop()
+
+
+def validate_dir(path):
+    if not os.path.isdir(path):
+        die("%s is not a folder" % path)
+    if not os.access(path, os.R_OK | os.X_OK):
+        die("%s is not readable by %s" % (path, os.environ.get("USER", "this user")))
+    if path in ("/", "/etc", "/usr", "/bin", "/sbin", "/var", "/boot", "/proc", "/sys", "/dev"):
+        die("refusing to start a conversation in %s" % path)
+    notes = []
+    if not os.access(path, os.W_OK):
+        notes.append("read-only for this user: Claude can read it but not change files there")
+    return notes
+
+
+def trusted_exact(path):
+    try:
+        return bool(json.load(open(CLAUDE_JSON)).get("projects", {}).get(path, {}).get("hasTrustDialogAccepted"))
+    except (OSError, ValueError):
+        return False
+
+
+def trusted(path):
+    try:
+        projects = json.load(open(CLAUDE_JSON)).get("projects", {})
+    except (OSError, ValueError):
+        return False
+    d = path
+    while True:
+        if projects.get(d, {}).get("hasTrustDialogAccepted"):
+            return True
+        if d in ("/", ""):
+            return False
+        d = os.path.dirname(d)
+
+
+# ---------------------------------------------------------------- launching
+def slug(s):
+    s = re.sub(r"[^a-z0-9._-]+", "-", s.lower()).strip("-.")
+    return s or "chat"
+
+
+def window_names():
+    if not has_session():
+        return set()
+    return set(tmux("list-windows", "-t", "=" + SESSION, "-F", "#{window_name}").stdout.split())
+
+
+def unique_window(base):
+    names = window_names()
+    if base not in names:
+        return base
+    i = 2
+    while "%s-%d" % (base, i) in names:
+        i += 1
+    return "%s-%d" % (base, i)
+
+
+INNER = r'''
+for v in $(compgen -e); do case "$v" in CLAUDECODE|CLAUDE_CODE_*|CLAUDE_PID|CLAUDE_EFFORT) unset "$v";; esac; done
+"$@"
+rc=$?
+printf '\n[claude exited with status %s. Reopen it later with: claude-sessions resume %s]\n[This window stays open; type exit to close it.]\n' "$rc" "$CLAUDE_SESSIONS_SID"
+exec "${SHELL:-/bin/bash}" -l
+'''
+
+
+def launch(path, window_base, label=None, extra=(), resume=None, fork=False, trust=False, rc=True,
+           worktree=None, wait=True, dry=False, notes=()):
+    need_tmux()
+    if not shutil.which(CLAUDE_BIN):
+        die("claude is not on PATH")
+    machine = CFG["machine_label"]
+    lockf = open(os.path.join(STATE_DIR, "spawn.lock"), "w") if not dry else None
+    if lockf:
+        fcntl.flock(lockf, fcntl.LOCK_EX)
+    window = unique_window(slug(window_base))
+    label = label or ("%s · %s" % (machine, window))
+    sid = None
+    args = [CLAUDE_BIN]
+    if resume:
+        args += ["--resume", resume]
+        if fork:
+            args += ["--fork-session"]
+        else:
+            sid = resume
+    if not sid:
+        sid = str(uuid.uuid4())
+        if not (resume and not fork):
+            args += ["--session-id", sid]
+    args += ["--name", label]
+    if worktree is not None:
+        args += ["--worktree"] + ([worktree] if worktree else [])
+    if rc:
+        args += ["--remote-control", label]
+    args += list(extra)
+    if dry:
+        print("folder:  %s\nwindow:  %s:%s\nname:    %s\ncommand: %s" % (path, SESSION, window, label, shlex.join(args)))
+        for n in notes:
+            print("note:    " + n)
+        return
+    inner = ["bash", "-c", INNER, "_"] + args
+    env = ["-e", "CLAUDE_SESSIONS_SID=" + sid]
+    fmt = "#{window_id}\t#{pane_id}"
+    if has_session():
+        p = tmux("new-window", "-d", "-P", "-F", fmt, "-t", "=" + SESSION + ":", "-n", window, "-c", path, *env, *inner, check=True)
+    else:
+        p = tmux("new-session", "-d", "-P", "-F", fmt, "-s", SESSION, "-n", window, "-c", path, *env, *inner, check=True)
+    win_id, pane = p.stdout.strip().split("\t")
+    tmux("set-option", "-w", "-t", win_id, "automatic-rename", "off")
+    tmux("set-option", "-w", "-t", win_id, "allow-rename", "off")
+    lockf.close()
+    register(sid, dir=path, window_name=window, window_id=win_id, tmux_session=SESSION, label=label,
+             remote_control=rc, closed=None, forked_from=resume if fork else None, created=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+    state, url = "started", None
+    if wait:
+        state, url = wait_ready(pane, trust)
+    if state == "exited":
+        with Registry() as r:
+            if not resume or fork:
+                r.data["sessions"].pop(sid, None)
+            r.save()
+    elif wait:
+        sid = reconcile(sid, win_id)
+    print("conversation: %s" % label)
+    print("folder:       %s" % path)
+    print("tmux window:  %s:%s (%s)" % (SESSION, window, win_id))
+    print("session id:   %s%s" % (sid, " (forked from %s)" % resume if fork else ""))
+    for n in notes:
+        print("note:         " + n)
+    if rc:
+        print("remote:       %s" % (url or "look for '%s' in the Claude app or claude.ai/code" % label))
+    print("attach:       claude-sessions attach %s   (detach again with Ctrl-b d)" % window)
+    if state == "trust":
+        print("waiting:      Claude is asking whether to trust this folder. Attach and answer it, "
+              "or rerun with --trust next time.")
+    elif state == "prompt":
+        print("waiting:      Claude is showing a startup prompt. Attach to answer it.")
+    elif state == "exited":
+        print("problem:      claude exited during startup; attach to read why.")
+    elif state == "slow":
+        print("note:         Claude has not finished starting yet; check with: claude-sessions list")
+
+
+def reconcile(sid, win_id):
+    """Claude may pick its own session ID (for example with --worktree); record the one actually running."""
+    for _ in range(5):
+        for it in live_sessions():
+            tm = it.get("tmux")
+            if tm and tm["window_id"] == win_id:
+                real = it.get("sessionId")
+                if real and real != sid:
+                    with Registry() as r:
+                        e = r.data["sessions"].pop(sid, {})
+                        e.update(session_id=real, dir=it.get("cwd") or e.get("dir"))
+                        r.data["sessions"][real] = e
+                        r.save()
+                return real or sid
+        time.sleep(1)
+    return sid
+
+
+def wait_ready(pane, trust, secs=60):
+    url = None
+    for _ in range(secs):
+        time.sleep(1)
+        p = tmux("capture-pane", "-p", "-t", pane)
+        if p.returncode != 0:
+            return "exited", None
+        screen = p.stdout
+        if "[claude exited with status" in screen:
+            return "exited", None
+        m = URL_RE.findall(screen)
+        if m:
+            url = m[-1]
+        if re.search(r"trust the files|trust this folder|Do you trust", screen, re.I):
+            if not trust:
+                return "trust", None
+            if re.search(r"❯\s*(1\.\s*)?Yes", screen):
+                tmux("send-keys", "-t", pane, "Enter")
+            else:
+                tmux("send-keys", "-t", pane, "Down")
+            continue
+        if re.search(r"\? for shortcuts|shift\+tab to cycle|Remote Control (is )?(active|on|connected)|bypass permissions", screen, re.I):
+            for _ in range(10):
+                if url:
+                    break
+                time.sleep(1)
+                m = URL_RE.findall(tmux("capture-pane", "-p", "-t", pane).stdout)
+                url = m[-1] if m else None
+            return "ready", url
+        if re.search(r"Press Enter to continue|Select login method|\(y/n\)", screen):
+            return "prompt", None
+    return "slow", url
+
+
+# ---------------------------------------------------------------- commands
+def cmd_list(a):
+    lives = live_sessions()
+    reg = registry()
+    rows = []
+    running = set()
+    for it in lives:
+        sid = it.get("sessionId", "")
+        running.add(sid)
+        tm = it.get("tmux")
+        rows.append({"session_id": sid, "name": it.get("name") or (reg.get(sid) or {}).get("label") or "",
+                     "status": it.get("status") or "running", "dir": it.get("cwd") or "", "pid": it.get("pid"),
+                     "window": "%s:%s" % (tm["session"], tm["window"]) if tm else "-",
+                     "window_id": tm["window_id"] if tm else None, "in_tmux": bool(tm)})
+    for sid, e in reg.items():
+        if sid in running or (e.get("closed") and not a.all):
+            continue
+        if not a.all and not os.path.isdir(e.get("dir") or "/nonexistent"):
+            continue
+        rows.append({"session_id": sid, "name": e.get("label", ""), "status": "closed" if e.get("closed") else "stopped",
+                     "dir": e.get("dir", ""), "pid": None, "window": "-", "window_id": None, "in_tmux": False})
+    if a.json:
+        print(json.dumps(rows, indent=2))
+        return
+    if not rows:
+        print("no conversations")
+        return
+    w = [max(len(str(r[k])) for r in rows + [{"window": "WINDOW", "status": "STATUS", "name": "NAME"}]) for k in ("window", "status", "name")]
+    print("%-*s  %-*s  %-*s  %-8s  %s" % (w[0], "WINDOW", w[1], "STATUS", w[2], "NAME", "SESSION", "FOLDER"))
+    for r in rows:
+        print("%-*s  %-*s  %-*s  %-8s  %s" % (w[0], r["window"], w[1], r["status"], w[2], r["name"], r["session_id"][:8], r["dir"]))
+    stopped = [r for r in rows if r["status"] == "stopped"]
+    outside = [r for r in rows if r["pid"] and not r["in_tmux"]]
+    if stopped:
+        print("\nstopped: reopen with  claude-sessions resume <name or session>  (or all with: claude-sessions restore)")
+    if outside:
+        print("outside tmux (lost if their terminal closes): %s. Run /move-chat inside them." % ", ".join(r["name"] or r["session_id"][:8] for r in outside))
+
+
+def cmd_spawn(a):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    path = resolve_project(a.project, create=a.create, dry=a.dry_run)
+    notes = validate_dir(path) if os.path.isdir(path) else ["will be created"]
+    if a.worktree is not None and not repo_root(path):
+        die("--worktree needs a git repository; %s is not in one" % path)
+    if a.worktree is not None and not os.access(repo_root(path), os.W_OK):
+        die("%s is not writable by this user, so Claude cannot create a worktree there" % repo_root(path))
+    if a.worktree is not None and not trusted_exact(path):
+        die("Claude only makes worktrees in a folder you have trusted directly. Start one normal conversation "
+            "there first (claude-sessions spawn %s --trust), then retry with -w." % path)
+    if not trusted(path) and not a.trust:
+        notes.append("Claude has not been told to trust this folder yet; it will ask once")
+    base = a.name or os.path.basename(path)
+    if a.worktree:
+        base = "%s-%s" % (base, a.worktree)
+    launch(path, base, label=None if not a.name else "%s · %s" % (CFG["machine_label"], slug(a.name)),
+           extra=a.claude_args, trust=a.trust, rc=not a.no_rc, worktree=a.worktree, wait=not a.no_wait,
+           dry=a.dry_run, notes=notes)
+
+
+def cmd_attach(a):
+    need_tmux()
+    target = "=" + SESSION
+    if a.target:
+        sid, live, reg = find_target(a.target, want_live=True)
+        tm = (live or {}).get("tmux")
+        if live and not tm:
+            die("that conversation runs outside tmux (pid %s). Run /move-chat inside it first." % live.get("pid"))
+        if not tm:
+            die("no running conversation matches '%s' (try: claude-sessions list)" % a.target)
+        target = tm["window_id"]
+    elif not has_session():
+        die("there is no '%s' tmux session yet; start one with: claude-sessions spawn <project>" % SESSION)
+    if os.environ.get("TMUX"):
+        os.execvp("tmux", ["tmux", "switch-client", "-t", target])
+    if a.target:
+        tmux("select-window", "-t", target)
+    os.execvp("tmux", ["tmux", "attach-session", "-t", target if not a.target else "=" + SESSION])
+
+
+def cmd_resume(a):
+    sid, live, reg = find_target(a.target)
+    if not sid:
+        die("no conversation matches '%s' (try: claude-sessions list --all)" % a.target)
+    if live and not a.fork:
+        tm = live.get("tmux")
+        where = "tmux window %s:%s" % (tm["session"], tm["window"]) if tm else "pid %s, outside tmux" % live.get("pid")
+        die("%s is still running (%s). Attach to it, or use --fork for a copy with a new session ID." % (sid[:8], where))
+    path = (reg or {}).get("dir") or transcript_cwd(sid)
+    if not path or not os.path.isdir(path):
+        die("cannot tell which folder %s ran in; resume it by hand: cd <folder> && claude --resume %s" % (sid[:8], sid))
+    base = re.sub(r"-\d+$", "", (reg or {}).get("window_name") or os.path.basename(path))
+    label = None if a.fork else (reg or {}).get("label")
+    launch(path, base, label=label, resume=sid, fork=a.fork, rc=not a.no_rc, notes=validate_dir(path))
+
+
+def cmd_close(a):
+    sid, live, reg = find_target(a.target, want_live=True)
+    if not live:
+        die("no running conversation matches '%s'" % a.target)
+    tm = live.get("tmux")
+    if not tm:
+        die("that conversation is outside tmux; end it in its own terminal with /exit")
+    if live.get("status") == "busy" and not a.force:
+        die("%s is busy. Wait for it to finish, or add --force to send /exit anyway." % (live.get("name") or sid[:8]))
+    if not a.yes:
+        if not sys.stdin.isatty():
+            die("closing needs confirmation: add --yes")
+        if input("End '%s' in %s? The transcript is kept. [y/N] " % (live.get("name") or sid[:8], tm["window"])).lower() not in ("y", "yes"):
+            print("left running")
+            return
+    tmux("send-keys", "-t", tm["pane"], "Escape")
+    time.sleep(0.3)
+    tmux("send-keys", "-t", tm["pane"], "-l", "/exit")
+    tmux("send-keys", "-t", tm["pane"], "Enter")
+    for _ in range(30):
+        time.sleep(0.5)
+        if not alive(live["pid"]):
+            break
+        screen = tmux("capture-pane", "-p", "-t", tm["pane"]).stdout
+        if "Exiting worktree session" in screen and re.search(r"❯\s*1\.\s*Keep worktree", screen):
+            tmux("send-keys", "-t", tm["pane"], "Enter")   # always keep the worktree; removing it is up to you
+            print("kept the worktree (remove it later with: git worktree remove <path>)")
+    if alive(live["pid"]):
+        die("claude did not exit; attach and check: claude-sessions attach %s" % tm["window"])
+    if reg or sid in registry():
+        register(sid, closed=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+    if not a.keep_window:
+        tmux("kill-window", "-t", tm["window_id"])
+    print("closed %s (%s). Reopen with: claude-sessions resume %s" % (live.get("name") or "", sid[:8], sid[:8]))
+
+
+def ensure_session_for_move(src_session):
+    """Make sure SESSION exists; if not, and src_session holds only this window, rename it instead."""
+    if has_session():
+        return "move"
+    n = len(tmux("list-windows", "-t", "=" + src_session).stdout.splitlines())
+    if n == 1:
+        tmux("rename-session", "-t", "=" + src_session, SESSION, check=True)
+        return "renamed"
+    return "create"
+
+
+def adopt_pane(tm, name, sid, path, label):
+    how = ensure_session_for_move(tm["session"]) if tm["session"] != SESSION else "already"
+    if how == "create":
+        # move into a new session: create it around the moved window, then drop the placeholder
+        tmux("new-session", "-d", "-s", SESSION, "-n", "_placeholder", check=True)
+        tmux("move-window", "-s", tm["window_id"], "-t", "=" + SESSION + ":", check=True)
+        tmux("kill-window", "-t", "=" + SESSION + ":_placeholder")
+    elif how == "move":
+        tmux("move-window", "-s", tm["window_id"], "-t", "=" + SESSION + ":", check=True)
+    window = name if name == tm["window"] else unique_window(name)
+    tmux("rename-window", "-t", tm["window_id"], window, check=True)
+    tmux("set-option", "-w", "-t", tm["window_id"], "allow-rename", "off")
+    if sid:
+        register(sid, dir=path, window_name=window, window_id=tm["window_id"], tmux_session=SESSION, label=label, closed=None)
+    return window, how
+
+
+def cmd_adopt(a):
+    need_tmux()
+    p = tmux("display-message", "-p", "-t", a.target, "#{pane_pid}\t#{pane_id}\t#{session_name}\t#{window_id}\t#{window_index}\t#{window_name}")
+    if p.returncode != 0:
+        die("no tmux window '%s'" % a.target)
+    f = p.stdout.strip().split("\t")
+    tm = {"pane": f[1], "session": f[2], "window_id": f[3], "index": f[4], "window": f[5]}
+    sid = path = label = None
+    for it in live_sessions():
+        t = it.get("tmux")
+        if t and t["window_id"] == tm["window_id"]:
+            sid, path, label = it["sessionId"], it.get("cwd"), it.get("name")
+    name = slug(a.name or (os.path.basename(repo_root(path) or path) if path else tm["window"]))
+    window, how = adopt_pane(tm, name, sid, path, label)
+    print("moved %s:%s to %s:%s without restarting it%s" % (tm["session"], tm["window"], SESSION, window,
+          " (renamed the session)" if how == "renamed" else ""))
+    if sid:
+        print("session id: %s" % sid)
+
+
+def cmd_move(a):
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    pid = os.environ.get("CLAUDE_PID")
+    if not sid or not (pid or "").isdigit():
+        die("run this from inside a Claude Code conversation (/move-chat)")
+    pid = int(pid)
+    need_tmux()
+    tm = pane_for_pid(pid, panes())
+    cwd = os.path.realpath("/proc/%d/cwd" % pid) if os.path.exists("/proc/%d/cwd" % pid) else os.getcwd()
+    if tm and tm["session"] == SESSION:
+        print("This conversation is already in the '%s' tmux session (window %s)." % (SESSION, tm["window"]))
+        return
+    if tm:
+        window, how = adopt_pane(tm, slug(os.path.basename(repo_root(cwd) or cwd)), sid, cwd, None)
+        print("Moved this conversation to %s:%s without restarting it. Attach with: claude-sessions attach %s" % (SESSION, window, window))
+        return
+    if not a.restart:
+        print("This conversation runs outside tmux, so moving it means stopping this process and resuming the same "
+              "conversation in a new tmux window (history kept, Remote Control on). Run again with --restart --yes to do that.")
+        return
+    if not a.yes:
+        die("add --yes to confirm stopping and resuming this conversation")
+    name = next((it.get("name") for it in live_sessions() if it.get("sessionId") == sid), None)
+    register(sid, dir=cwd, window_name=slug(os.path.basename(repo_root(cwd) or cwd)), label=name,
+             tmux_session=SESSION, remote_control=True, closed=None)
+    me = os.path.realpath(__file__)
+    log = os.path.join(STATE_DIR, "move-%s.log" % sid[:8])
+    os.makedirs(STATE_DIR, exist_ok=True)
+    helper = ("sleep 2; kill -TERM %d; for i in $(seq 1 40); do kill -0 %d 2>/dev/null || break; sleep 0.5; done; "
+              "kill -0 %d 2>/dev/null && { echo 'still running; not resuming'; exit 1; }; exec %s resume %s"
+              % (pid, pid, pid, shlex.quote(me), sid))
+    with open(log, "w") as lf:
+        subprocess.Popen(["bash", "-c", helper], stdin=subprocess.DEVNULL, stdout=lf, stderr=lf, start_new_session=True,
+                         cwd=cwd)
+    print("Stopping this process in 2 seconds and resuming the conversation in tmux session '%s'. "
+          "Then: claude-sessions attach (log: %s)" % (SESSION, log))
+
+
+def cmd_restore(a):
+    running = {it.get("sessionId") for it in live_sessions()}
+    todo = [e for sid, e in registry().items() if sid not in running and not e.get("closed") and os.path.isdir(e.get("dir") or "/x")]
+    if not todo:
+        print("nothing to restore: every registered conversation is running or closed")
+        return
+    for e in sorted(todo, key=lambda e: e.get("created", "")):
+        if not glob.glob(os.path.join(CLAUDE_DIR, "projects", "*", e["session_id"] + ".jsonl")):
+            print("skip %s (%s): it has no transcript, so there is nothing to resume. Drop it with: claude-sessions forget %s"
+                  % (e.get("label") or e.get("window_name"), e["session_id"][:8], e["session_id"][:8]))
+            continue
+        if a.dry_run:
+            print("would resume %s (%s) in %s" % (e.get("label") or e.get("window_name"), e["session_id"][:8], e["dir"]))
+            continue
+        print("== resuming %s" % (e.get("label") or e["session_id"][:8]))
+        base = re.sub(r"-\d+$", "", e.get("window_name") or os.path.basename(e["dir"]))
+        launch(e["dir"], base, label=e.get("label"), resume=e["session_id"], rc=e.get("remote_control", True))
+
+
+def cmd_forget(a):
+    sid, live, reg = find_target(a.target)
+    if not reg:
+        die("'%s' is not in the registry" % a.target)
+    with Registry() as r:
+        r.data["sessions"].pop(sid, None)
+        r.save()
+    print("forgot %s (the transcript is untouched)" % sid[:8])
+
+
+def cmd_feed(a):
+    out = []
+    for it in live_sessions():
+        tm = it.get("tmux")
+        started = it.get("startedAt")
+        out.append({"name": it.get("name") or "", "project": os.path.basename((it.get("cwd") or "").rstrip("/")),
+                    "status": it.get("status") or "running", "window": tm["window"] if tm else None,
+                    "in_tmux": bool(tm), "age_minutes": int((time.time() * 1000 - started) / 60000) if started else None})
+    doc = json.dumps({"generated": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "host": CFG["machine_label"],
+                      "conversations": out}, indent=2)
+    if a.out:
+        tmp = a.out + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(doc + "\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, a.out)
+    else:
+        print(doc)
+
+
+# ---------------------------------------------------------------- argument parsing
+def main(argv):
+    import argparse
+    extra = []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, extra = argv[:i], argv[i + 1:]
+    ap = argparse.ArgumentParser(prog="claude-sessions", description=__doc__.split("\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog="\n".join(__doc__.split("\n")[2:]))
+    sp = ap.add_subparsers(dest="cmd")
+    p = sp.add_parser("list"); p.add_argument("--all", action="store_true"); p.add_argument("--json", action="store_true")
+    p = sp.add_parser("spawn"); p.add_argument("project"); p.add_argument("-n", "--name")
+    p.add_argument("-w", "--worktree", nargs="?", const="", default=None)
+    for f in ("--create", "--trust", "--no-rc", "--no-wait", "--dry-run"):
+        p.add_argument(f, action="store_true")
+    p = sp.add_parser("attach"); p.add_argument("target", nargs="?")
+    p = sp.add_parser("resume"); p.add_argument("target"); p.add_argument("--fork", action="store_true"); p.add_argument("--no-rc", action="store_true")
+    p = sp.add_parser("close"); p.add_argument("target")
+    for f in ("--yes", "--force", "--keep-window"):
+        p.add_argument(f, action="store_true")
+    p = sp.add_parser("adopt"); p.add_argument("target"); p.add_argument("-n", "--name")
+    p = sp.add_parser("move"); p.add_argument("--restart", action="store_true"); p.add_argument("--yes", action="store_true")
+    p = sp.add_parser("restore"); p.add_argument("--dry-run", action="store_true")
+    p = sp.add_parser("forget"); p.add_argument("target")
+    p = sp.add_parser("feed"); p.add_argument("--out")
+    a = ap.parse_args(argv)
+    a.claude_args = extra
+    if extra and a.cmd != "spawn":
+        die("arguments after -- are only for spawn")
+    if not a.cmd:
+        a.cmd, a.all, a.json = "list", False, False
+    os.makedirs(STATE_DIR, exist_ok=True)
+    {"list": cmd_list, "spawn": cmd_spawn, "attach": cmd_attach, "resume": cmd_resume, "close": cmd_close,
+     "adopt": cmd_adopt, "move": cmd_move, "restore": cmd_restore, "forget": cmd_forget, "feed": cmd_feed}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    main(sys.argv[1:])

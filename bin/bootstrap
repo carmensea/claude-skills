@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# bootstrap: set up (or remove) the claude-skills infrastructure on this machine. macOS and Ubuntu.
+#
+# Usage: bootstrap [--auto-attach] [--no-timer] [--dry-run]
+#        bootstrap --uninstall [--dry-run]
+#
+#   --auto-attach   add the guarded tmux auto-attach block to ~/.bashrc (servers you SSH into, not your laptop)
+#   --no-timer      skip the systemd user timer (Linux); the SessionStart hook still syncs
+#   --uninstall     remove everything bootstrap added; the checkout, keys and transcripts are kept
+#
+# First time on a new machine (docs/BOOTSTRAP.md):
+#   1. git clone <your fork> ~/projects/claude-skills
+#   2. put the trusted public keys in ~/.config/claude-skills/allowed_signers (docs/SIGNING.md)
+#   3. ~/projects/claude-skills/bin/bootstrap [--auto-attach]
+# Re-running is safe: every step checks before it changes anything. Never uses sudo.
+set -u
+here=$(cd "$(dirname "$(python3 -I -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$0")")" && pwd)
+REPO=$(cd "$here/.." && pwd)
+CONF=${CLAUDE_SKILLS_CONFIG:-$HOME/.config/claude-skills}
+SIGNERS=$CONF/allowed_signers
+SS="$REPO/bin/skill-sync"
+BEGIN="# >>> claude-skills auto-attach >>>"
+END="# <<< claude-skills auto-attach <<<"
+TMUX_LINE="source-file $REPO/shell/tmux.conf"
+AUTO=0 TIMER=1 DRY=0 UNINSTALL=0
+for a in "$@"; do
+  case "$a" in
+    --auto-attach) AUTO=1 ;; --no-timer) TIMER=0 ;; --dry-run) DRY=1 ;; --uninstall) UNINSTALL=1 ;;
+    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $a" >&2; exit 2 ;;
+  esac
+done
+step() { printf '\n== %s\n' "$*"; }
+do_() { if [ "$DRY" = 1 ]; then echo "[dry-run] $*"; return 1; fi; return 0; }
+backup() { [ -f "$1" ] && cp -p "$1" "$1.bak-claude-skills-$(date +%Y%m%dT%H%M%S)" && echo "backup: $1.bak-claude-skills-*"; }
+
+if [ "$UNINSTALL" = 1 ]; then
+  step "auto-attach block"
+  if grep -qF "$BEGIN" "$HOME/.bashrc" 2>/dev/null; then
+    do_ "remove the block from ~/.bashrc" && backup "$HOME/.bashrc" &&
+      python3 -I - "$HOME/.bashrc" "$BEGIN" "$END" <<'PY'
+import sys
+p, b, e = sys.argv[1:4]
+lines, out, skip = open(p).read().split("\n"), [], False
+for l in lines:
+    if l.strip() == b: skip = True; continue
+    if l.strip() == e: skip = False; continue
+    if not skip: out.append(l)
+open(p, "w").write("\n".join(out))
+PY
+    echo "removed"
+  else echo "not present"; fi
+  step "tmux config"
+  if [ -f "$HOME/.tmux.conf" ] && grep -qxF "$TMUX_LINE" "$HOME/.tmux.conf"; then
+    if [ "$(grep -cv '^\s*\(#.*\)\?$' "$HOME/.tmux.conf")" = 1 ]; then do_ "remove ~/.tmux.conf (it only sourced ours)" && backup "$HOME/.tmux.conf" && rm "$HOME/.tmux.conf" && echo removed
+    else do_ "remove our source-file line" && backup "$HOME/.tmux.conf" && grep -vxF "$TMUX_LINE" "$HOME/.tmux.conf" > "$HOME/.tmux.conf.tmp" && mv "$HOME/.tmux.conf.tmp" "$HOME/.tmux.conf" && echo "removed the line"; fi
+  else echo "not present"; fi
+  step "skill-sync"
+  "$SS" uninstall $([ "$DRY" = 1 ] && echo --dry-run)
+  echo; echo "Kept: $REPO, $CONF, ~/.ssh keys, ~/.local/state/claude-sessions (registry), all transcripts."
+  exit 0
+fi
+
+step "dependencies"
+fail=0
+for b in git python3 ssh-keygen; do command -v "$b" >/dev/null && echo "ok   $b" || { echo "MISSING $b"; fail=1; }; done
+v=$(git --version | awk '{print $3}')
+python3 -I -c 'import sys; a=[int(x) for x in sys.argv[1].split(".")[:2]]; sys.exit(0 if a>=[2,34] else 1)' "$v" &&
+  echo "ok   git $v (SSH signatures)" || { echo "git $v is too old for SSH signatures; need 2.34+"; fail=1; }
+command -v tmux >/dev/null && echo "ok   tmux $(tmux -V | awk '{print $2}')" || echo "note tmux missing: spawn and sessions need it (macOS: brew install tmux)"
+command -v claude >/dev/null && echo "ok   claude" || echo "note claude CLI not on PATH"
+[ "$fail" = 0 ] || exit 1
+
+step "trusted signers"
+if [ ! -s "$SIGNERS" ]; then
+  echo "No $SIGNERS yet. Create it before anything is installed: see $REPO/docs/SIGNING.md"
+  exit 1
+fi
+echo "ok   $(grep -c . "$SIGNERS") trusted key(s) in $SIGNERS"
+"$SS" verify || { echo "Refusing to install: this checkout contains commits not signed by a trusted key."; exit 1; }
+
+step "commit signing in this checkout"
+key=${CLAUDE_SKILLS_SIGNING_KEY:-$HOME/.ssh/claude-skills-signing}
+if [ -f "$key.pub" ]; then
+  if [ "$(git -C "$REPO" config user.signingkey)" != "$key.pub" ] || [ "$(git -C "$REPO" config commit.gpgsign)" != true ]; then
+    do_ "configure signing with $key.pub" && {
+      git -C "$REPO" config gpg.format ssh
+      git -C "$REPO" config user.signingkey "$key.pub"
+      git -C "$REPO" config commit.gpgsign true
+      git -C "$REPO" config tag.gpgsign true
+      git -C "$REPO" config gpg.ssh.allowedSignersFile "$SIGNERS"
+      echo "configured"; }
+  else echo "ok   commits here are signed with $key.pub"; fi
+  grep -qF "$(cut -d' ' -f1,2 "$key.pub")" "$SIGNERS" || echo "note this machine's key is not in $SIGNERS yet: its commits will be refused elsewhere (docs/SIGNING.md)"
+else
+  echo "note no signing key at $key yet; this machine can sync but not publish changes (docs/SIGNING.md step 1)"
+fi
+
+step "machine config"
+if [ ! -f "$CONF/config" ]; then
+  do_ "write $CONF/config" && mkdir -p "$CONF" && cat > "$CONF/config" <<EOF && echo "wrote $CONF/config"
+# claude-skills machine settings (not synced). KEY=VALUE.
+machine_label=$(hostname -s 2>/dev/null | tr '[:upper:]' '[:lower:]')
+tmux_session=claude
+spawn_roots=~/projects:~/code:~/src:~/experiments
+EOF
+else echo "ok   $CONF/config exists (left as is)"; fi
+[ -f "$CONF/projects" ] || { do_ "write $CONF/projects" && printf '# Project aliases for spawn (not synced): NAME PATH\n' > "$CONF/projects"; }
+
+step "skills, commands, hook and timer"
+args=(); [ "$TIMER" = 0 ] && args+=(--no-timer); [ "$DRY" = 1 ] && args+=(--dry-run)
+"$SS" install "${args[@]+"${args[@]}"}"
+
+step "tmux config"
+if [ ! -f "$HOME/.tmux.conf" ]; then
+  do_ "create ~/.tmux.conf" && printf '# claude-skills shared settings (keep this line; add machine-only settings below it)\n%s\n' "$TMUX_LINE" > "$HOME/.tmux.conf" && echo "created ~/.tmux.conf (applies to new tmux servers; reload a running one with: tmux source-file ~/.tmux.conf)"
+elif grep -qxF "$TMUX_LINE" "$HOME/.tmux.conf"; then echo "ok   ~/.tmux.conf sources the shared settings"
+else echo "note ~/.tmux.conf exists and is yours; to use the shared settings add this line to it:"; echo "     $TMUX_LINE"; fi
+
+if [ "$AUTO" = 1 ]; then
+  step "tmux auto-attach in ~/.bashrc"
+  if grep -qF "$BEGIN" "$HOME/.bashrc" 2>/dev/null; then echo "ok   already present"
+  else do_ "append the guarded block to ~/.bashrc" && backup "$HOME/.bashrc" && cat >> "$HOME/.bashrc" <<EOF && echo "added (bypass: touch ~/.no-auto-tmux)"
+
+$BEGIN
+# Managed by $REPO/bin/bootstrap; remove with: bootstrap --uninstall
+[ -f "$REPO/shell/auto-attach.bash" ] && . "$REPO/shell/auto-attach.bash"
+$END
+EOF
+  fi
+fi
+
+step "doctor"
+"$SS" doctor
+echo
+echo "Done. Docs: $REPO/README.md"

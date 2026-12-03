@@ -1,0 +1,64 @@
+{
+  "_doc": "Third-party sources. Nothing here is installed unless enabled is true, and pinned skills are fetched only at their exact commit (ref, 40 characters). Upgrades happen only by editing this file in a reviewed, signed commit. See docs/EXTERNAL.md.",
+  "upstreams": [
+    {
+      "name": "its-everdred-skills",
+      "repo": "https://github.com/its-everdred/skills.git",
+      "ref": "3b5edd83278f181ee9622d609228600dc481a21f",
+      "reviewed": "2026-12-03",
+      "license": "MIT",
+      "license_file": "external/licenses/its-everdred-skills.LICENSE",
+      "description": "Personal Claude Code skills by everdred. Source of our adapted skills; nothing from it is installed directly.",
+      "adapted": {
+        "new": "skills/adapted/spawn",
+        "move-chat": "skills/adapted/move-chat",
+        "skill-sync": "skills/adapted/skill-sync",
+        "status-report": "skills/adapted/status-report",
+        "build-order": "skills/adapted/build-order",
+        "research-spike": "skills/adapted/research-spike"
+      },
+      "not_adopted": {
+        "remind": "backlog: strong candidate (backlog/BACKLOG.md)",
+        "meta-improve": "skip: an hourly background listener that edits skills on its own, against reviewed changes",
+        "pr-monitor": "skip: needs gh and a public smee.io relay; built for Codex",
+        "branch-cascade": "backlog: no stacked-PR workflow today; needs gh",
+        "reopen-pr": "backlog: needs gh",
+        "full-review-audit": "backlog: depends on several third-party review lenses",
+        "black-october": "backlog: a dated incident snapshot around a third-party security skill",
+        "publish-mobile-app": "skip: Expo only",
+        "switch-login": "skip: one Claude account",
+        "setup-switch-login": "skip: one Claude account",
+        "splice-youtube-quotes": "skip: not relevant",
+        "global/CLAUDE.md": "not adopted: no global CLAUDE.md until the owner asks for one"
+      }
+    }
+  ],
+  "marketplaces": [
+    {
+      "name": "claude-plugins-official",
+      "source": "anthropics/claude-plugins-official",
+      "enabled": true,
+      "notes": "Registered by Claude Code itself. Nothing is installed from it by this repo."
+    },
+    {
+      "name": "every-marketplace",
+      "source": "EveryInc/compound-engineering-plugin",
+      "enabled": false,
+      "notes": "Only needed for compound-engineering, which is deferred."
+    }
+  ],
+  "plugins": [
+    {
+      "id": "compound-engineering@every-marketplace",
+      "version": "3.40.0",
+      "commit": "2346bcd68bb2958fc6404e894ecf1f98ceb44e45",
+      "license": "MIT",
+      "license_file": "external/licenses/compound-engineering.LICENSE",
+      "enabled": false,
+      "reviewed": "2026-12-03",
+      "depends": ["node (light-webserver.js)", "python3", "other model CLIs only for cross-model review"],
+      "reason": "Deferred. research-spike and build-order work without it. If enabled later: install only after re-reviewing this commit, use ce-brainstorm, ce-plan and ce-doc-review, and set cross_model_review_mode: off so documents never go to another provider. claude plugin install cannot pin a commit, so check the installed version against this entry."
+    }
+  ],
+  "skills": []
+}

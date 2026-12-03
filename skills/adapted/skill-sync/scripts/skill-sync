@@ -1,0 +1,516 @@
+#!/usr/bin/env bash
+# skill-sync: keep this machine's Claude Code skills in step with the claude-skills repo.
+#
+# Usage: skill-sync [COMMAND] [OPTIONS]
+#
+#   sync [--dry-run] [--offline] [--quiet]   pull verified commits, link skills (default)
+#   session-start                            SessionStart hook: quick quiet sync, tells Claude what changed
+#   status                                   last run, versions, links, pending updates
+#   doctor                                   check dependencies, signing, hook, timer, collisions
+#   install [--no-timer] [--dry-run]         merge the hook, link bin/, install the timer (Linux)
+#   uninstall [--dry-run]                    remove only what install and sync added
+#   upstream-check                           compare pinned external sources with upstream (read-only)
+#   verify                                   check that every commit in the checkout is signed by a trusted key
+#
+# Safety rules (see docs/SKILL-SYNC.md):
+#   - Updates only fast-forward main, and only to commits whose every new commit is signed by a key in
+#     ~/.config/claude-skills/allowed_signers (kept outside the repo). A failure keeps the last good version.
+#   - A checkout with uncommitted changes, another branch, or local commits is never updated.
+#   - A skill or command that exists and is not ours is reported and left alone.
+#   - External sources are fetched only at their pinned commit and never executed.
+#   - Settings: only the hooks in config/settings.managed.json are merged; nothing else is written.
+# Needs bash, git (2.34+ for SSH signatures), python3. No sudo, ever.
+set -u
+
+die() { echo "skill-sync: $*" >&2; exit 1; }
+
+self=$(python3 -I -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0" 2>/dev/null) || die "python3 is required"
+REPO=${SKILLS_REPO:-$(cd "$(dirname "$self")/../../../.." && pwd)}
+CLAUDE_DIR=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+SKILLS_DIR=$CLAUDE_DIR/skills
+SETTINGS=$CLAUDE_DIR/settings.json
+CONF_DIR=${CLAUDE_SKILLS_CONFIG:-$HOME/.config/claude-skills}
+SIGNERS=${CLAUDE_SKILLS_SIGNERS:-$CONF_DIR/allowed_signers}
+STATE_DIR=${CLAUDE_SKILLS_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/claude-skills}
+EXTERNAL_DIR=${CLAUDE_SKILLS_EXTERNAL:-${XDG_DATA_HOME:-$HOME/.local/share}/claude-skills/external}
+BIN_DIR=${CLAUDE_SKILLS_BIN:-$HOME/.local/bin}
+UNIT_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+BRANCH=main
+STATE=$STATE_DIR/state.json
+LOCK=$STATE_DIR/lock
+
+DRY=0 QUIET=0 OFFLINE=0 NO_TIMER=0 FETCH_TIMEOUT=20 WAIT_LOCK=30
+out=()      # lines to report
+warn=()     # problems the user should see
+changed=0
+
+say() { out+=("$*"); }
+problem() { warn+=("$*"); }
+act() { if [ "$DRY" = 1 ]; then say "[dry-run] $*"; return 1; fi; return 0; }
+
+# Run a command with a time limit; macOS has no `timeout`, so fall back to python3.
+with_timeout() {
+  local secs=$1; shift
+  if command -v timeout >/dev/null 2>&1; then timeout "$secs" "$@"; return; fi
+  python3 -I -c '
+import os, signal, subprocess, sys
+p = subprocess.Popen(sys.argv[2:], start_new_session=True)
+try: sys.exit(p.wait(timeout=float(sys.argv[1])))
+except subprocess.TimeoutExpired:
+    os.killpg(p.pid, signal.SIGKILL); sys.exit(124)' "$secs" "$@"
+}
+
+g() { git -C "$REPO" "$@"; }
+
+# ---------- lock: one sync at a time (mkdir is atomic on both macOS and Linux) ----------
+take_lock() {
+  mkdir -p "$STATE_DIR"
+  local i pid
+  for i in $(seq 1 "$1"); do
+    if mkdir "$LOCK" 2>/dev/null; then echo $$ >"$LOCK/pid"; trap 'rm -rf "$LOCK"' EXIT; return 0; fi
+    pid=$(cat "$LOCK/pid" 2>/dev/null || true)
+    if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then rm -rf "$LOCK"; continue; fi   # stale
+    # a lock dir with no pid file older than 10 minutes is stale too
+    if [ -z "$pid" ] && [ -n "$(find "$LOCK" -maxdepth 0 -mmin +10 2>/dev/null)" ]; then rm -rf "$LOCK"; continue; fi
+    sleep 1
+  done
+  return 1
+}
+
+# ---------- state file ----------
+state_get() { python3 -I -c 'import json,sys
+try: print(json.load(open(sys.argv[1])).get(sys.argv[2]) or "")
+except Exception: print("")' "$STATE" "$1"; }
+
+state_set() {   # state_set key=value ...
+  [ "$DRY" = 1 ] && return 0
+  mkdir -p "$STATE_DIR"
+  python3 -I - "$STATE" "$@" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+try: d = json.load(open(path))
+except Exception: d = {}
+for kv in sys.argv[2:]:
+    k, v = kv.split("=", 1)
+    d[k] = v
+tmp = path + ".tmp"
+with open(tmp, "w") as f: json.dump(d, f, indent=2, sort_keys=True); f.write("\n")
+os.replace(tmp, path)
+PY
+}
+
+# ---------- update the checkout: verified fast-forward only ----------
+verify_range() {   # verify_range <from> <to>: every commit in from..to (or all of <to> when from is empty)
+  local c bad=0 range
+  if [ -n "$1" ]; then range="$1..$2"; else range="$2"; fi
+  for c in $(g rev-list "$range"); do
+    if ! g -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$SIGNERS" verify-commit "$c" >/dev/null 2>&1; then
+      problem "commit ${c:0:10} is not signed by a trusted key ($(g log -1 --format='%an: %s' "$c" | cut -c1-60))"
+      bad=1
+    fi
+  done
+  return $bad
+}
+
+update_checkout() {
+  [ -d "$REPO/.git" ] || { problem "no git checkout at $REPO"; return 1; }
+  local branch head target
+  branch=$(g symbolic-ref --quiet --short HEAD 2>/dev/null || echo "(detached)")
+  head=$(g rev-parse HEAD 2>/dev/null) || { problem "the checkout has no commits"; return 1; }
+  state_set head="$head"
+
+  if [ "$OFFLINE" = 0 ] && g remote get-url origin >/dev/null 2>&1; then
+    if ! GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=8}" \
+        with_timeout "$FETCH_TIMEOUT" git -C "$REPO" fetch --quiet origin "$BRANCH" 2>/dev/null; then
+      say "fetch failed or timed out; using the local copy"
+    fi
+  fi
+  target=$(g rev-parse --verify --quiet "refs/remotes/origin/$BRANCH" || true)
+  [ -n "$target" ] || return 0
+  [ "$target" = "$head" ] && { state_set last_good="$head"; return 0; }
+
+  if [ "$branch" != "$BRANCH" ]; then problem "checkout is on '$branch', not $BRANCH; not updating"; return 0; fi
+  if [ -n "$(g status --porcelain --untracked-files=no)" ]; then
+    problem "uncommitted changes in $REPO; not updating (commit or stash them)"; return 0
+  fi
+  if ! g merge-base --is-ancestor "$head" "$target"; then
+    if g merge-base --is-ancestor "$target" "$head"; then say "local commits not pushed yet ($(g rev-list --count "$target..$head"))"
+    else problem "local $BRANCH and origin/$BRANCH have diverged; not updating"; fi
+    return 0
+  fi
+  if [ ! -s "$SIGNERS" ]; then
+    problem "no trusted signers file at $SIGNERS; not applying $(g rev-list --count "$head..$target") new commit(s)"
+    return 0
+  fi
+  if ! verify_range "$head" "$target"; then
+    problem "update to ${target:0:10} refused: signature check failed; staying on ${head:0:10} (last good)"
+    state_set last_refused="$target"
+    return 0
+  fi
+  local n; n=$(g rev-list --count "$head..$target")
+  if act "fast-forward $n verified commit(s) to ${target:0:10}"; then
+    g merge --ff-only --quiet "$target" || { problem "fast-forward failed"; return 0; }
+    say "updated: $n verified commit(s), now at ${target:0:10}"
+    changed=1
+  fi
+  state_set last_good="$target" head="$target"
+}
+
+# ---------- links ----------
+# ensure_link <source dir/file> <link path> <kind>; never replaces something that is not ours.
+ensure_link() {
+  local src=$1 link=$2 kind=$3 cur
+  if [ -L "$link" ]; then
+    cur=$(readlink "$link")
+    [ "$cur" = "$src" ] && return 0
+    case "$cur" in
+      "$REPO"/*|"$EXTERNAL_DIR"/*) act "relink $kind $(basename "$link")" && ln -sfn "$src" "$link" && say "relinked $kind $(basename "$link")" && changed=1 ;;
+      *) problem "$kind '$(basename "$link")' already exists as a link to $cur; left alone" ;;
+    esac
+    return 0
+  fi
+  if [ -e "$link" ]; then problem "$kind '$(basename "$link")' already exists and is not managed; left alone"; return 0; fi
+  act "link $kind $(basename "$link")" && mkdir -p "$(dirname "$link")" && ln -s "$src" "$link" && say "linked $kind $(basename "$link")" && changed=1
+}
+
+# remove our links in <dir> whose target is gone or no longer wanted; wanted names on stdin-free list $2
+prune_links() {
+  local dir=$1 wanted=$2 link cur name
+  [ -d "$dir" ] || return 0
+  for link in "$dir"/* "$dir"/.[!.]*; do
+    [ -L "$link" ] || continue
+    cur=$(readlink "$link"); name=$(basename "$link")
+    case "$cur" in "$REPO"/*|"$EXTERNAL_DIR"/*) ;; *) continue ;; esac
+    if [ ! -e "$link" ] || ! grep -qxF -- "$name" <<<"$wanted"; then
+      act "unlink $name" && rm "$link" && say "unlinked $name" && changed=1
+    fi
+  done
+}
+
+link_skills() {
+  local d name wanted="" seen=""
+  for d in "$REPO"/skills/own/*/ "$REPO"/skills/adapted/*/; do
+    [ -f "$d/SKILL.md" ] || continue
+    d=${d%/}; name=$(basename "$d")
+    if grep -qxF -- "$name" <<<"$seen"; then problem "two repo skills are named '$name'; skipping $d"; continue; fi
+    seen+="$name"$'\n'; wanted+="$name"$'\n'
+    ensure_link "$d" "$SKILLS_DIR/$name" skill
+  done
+  # pinned external skills (enabled in external/manifest.json)
+  local line
+  while IFS=$'\t' read -r name d; do
+    [ -n "$name" ] || continue
+    if grep -qxF -- "$name" <<<"$seen"; then problem "external skill '$name' clashes with a repo skill; skipped"; continue; fi
+    seen+="$name"$'\n'; wanted+="$name"$'\n'
+    ensure_link "$d" "$SKILLS_DIR/$name" skill
+  done < <(external_skills)
+  prune_links "$SKILLS_DIR" "$wanted"
+}
+
+link_bin() {
+  local f wanted=""
+  for f in "$REPO"/bin/*; do
+    [ -f "$f" ] && [ -x "$f" ] || continue
+    wanted+="$(basename "$f")"$'\n'
+    ensure_link "$f" "$BIN_DIR/$(basename "$f")" command
+  done
+  prune_links "$BIN_DIR" "$wanted"
+}
+
+# ---------- pinned external skills ----------
+# Prints "<skill name>\t<dir>" for every skill of every enabled pinned source, fetching missing pins.
+external_skills() {
+  local m="$REPO/external/manifest.json" name repo ref sub dir tmp s
+  [ -f "$m" ] || return 0
+  python3 -I -c '
+import json, sys
+for s in json.load(open(sys.argv[1])).get("skills", []):
+    if s.get("enabled") is True and s.get("repo") and s.get("ref"):
+        print("\t".join([s["name"], s["repo"], s["ref"], s.get("subpath", ".")]))' "$m" |
+  while IFS=$'\t' read -r name repo ref sub; do
+    case "$ref" in *[!0-9a-f]*|"") echo "skill-sync: $name: ref must be a full commit hash" >&2; continue ;; esac
+    [ ${#ref} = 40 ] || { echo "skill-sync: $name: ref must be a full 40-character commit hash" >&2; continue; }
+    dir="$EXTERNAL_DIR/$name@${ref:0:12}"
+    if [ ! -d "$dir" ]; then
+      [ "$DRY" = 1 ] && { echo "skill-sync: [dry-run] would fetch $name at ${ref:0:12}" >&2; continue; }
+      tmp=$(mktemp -d)
+      if git -C "$tmp" init -q && GIT_TERMINAL_PROMPT=0 with_timeout 60 git -C "$tmp" fetch -q --depth 1 "$repo" "$ref" &&
+         [ "$(git -C "$tmp" rev-parse FETCH_HEAD)" = "$ref" ] && git -C "$tmp" -c core.hooksPath=/dev/null checkout -q FETCH_HEAD; then
+        mkdir -p "$dir" && cp -R "$tmp/$sub/." "$dir/" && rm -rf "$dir/.git"
+        echo "skill-sync: fetched $name at ${ref:0:12}" >&2
+      else
+        echo "skill-sync: could not fetch $name at ${ref:0:12}" >&2
+      fi
+      rm -rf "$tmp"
+    fi
+    if [ -f "$dir/SKILL.md" ]; then printf '%s\t%s\n' "$name" "$dir"
+    else for s in "$dir"/*/; do [ -f "$s/SKILL.md" ] && printf '%s\t%s\n' "$(basename "$s")" "${s%/}"; done; fi
+  done
+}
+
+# ---------- settings: merge only our hooks ----------
+merge_settings() {   # merge_settings install|uninstall
+  local managed="$REPO/config/settings.managed.json"
+  [ -f "$managed" ] || return 0
+  mkdir -p "$STATE_DIR/backups"
+  local res
+  res=$(python3 -I - "$1" "$managed" "$SETTINGS" "$REPO" "$STATE" "$STATE_DIR/backups" "$DRY" <<'PY'
+import json, os, shutil, sys, time
+mode, managed_path, settings_path, repo, state_path, backups, dry = sys.argv[1:8]
+dry = dry == "1"
+def sub(o):
+    if isinstance(o, str): return o.replace("${SKILLS_REPO}", repo)
+    if isinstance(o, list): return [sub(x) for x in o]
+    if isinstance(o, dict): return {k: sub(v) for k, v in o.items()}
+    return o
+managed = sub(json.load(open(managed_path)))
+try: state = json.load(open(state_path))
+except Exception: state = {}
+previous = json.loads(state.get("managed_hook_commands") or "[]")
+if os.path.exists(settings_path) and os.path.getsize(settings_path):
+    try: settings = json.load(open(settings_path))
+    except Exception as e:
+        print("ERROR settings.json is not valid JSON; not touching it (%s)" % e); sys.exit(0)
+else:
+    settings = {}
+hooks = settings.setdefault("hooks", {}) if mode == "install" else settings.get("hooks", {})
+want = {}  # command -> (event, group)
+if mode == "install":
+    for event, groups in managed.get("hooks", {}).items():
+        for grp in groups:
+            for h in grp.get("hooks", []):
+                want[h["command"]] = (event, grp)
+msgs = []
+# remove commands we added before that are no longer wanted (or everything on uninstall)
+drop = [c for c in previous if c not in want]
+for event in list(hooks):
+    new_groups = []
+    for grp in hooks[event]:
+        kept = [h for h in grp.get("hooks", []) if h.get("command") not in drop]
+        if len(kept) != len(grp.get("hooks", [])): msgs.append("removed our %s hook" % event)
+        if kept: new_groups.append(dict(grp, hooks=kept))
+    if new_groups: hooks[event] = new_groups
+    else: del hooks[event]
+present = {h.get("command") for gs in hooks.values() for g in gs for h in g.get("hooks", [])}
+for cmd, (event, grp) in want.items():
+    if cmd in present: continue
+    hooks.setdefault(event, []).append(dict(grp, hooks=[h for h in grp["hooks"] if h["command"] == cmd]))
+    msgs.append("added %s hook" % event)
+if mode == "install": settings["hooks"] = hooks
+elif "hooks" in settings and not settings["hooks"]: del settings["hooks"]
+if not msgs:
+    print("OK"); sys.exit(0)
+if dry:
+    for m in msgs: print("DRY " + m)
+    sys.exit(0)
+if os.path.exists(settings_path):
+    b = os.path.join(backups, "settings.json." + time.strftime("%Y%m%dT%H%M%S"))
+    shutil.copy2(settings_path, b); msgs.append("backup: " + b)
+os.makedirs(os.path.dirname(settings_path), exist_ok=True)
+tmp = settings_path + ".skill-sync.tmp"
+with open(tmp, "w") as f: json.dump(settings, f, indent=2); f.write("\n")
+if os.path.exists(settings_path): shutil.copymode(settings_path, tmp)
+os.replace(tmp, settings_path)
+state["managed_hook_commands"] = json.dumps(sorted(want))
+with open(state_path + ".tmp", "w") as f: json.dump(state, f, indent=2, sort_keys=True); f.write("\n")
+os.replace(state_path + ".tmp", state_path)
+for m in msgs: print("DONE " + m)
+PY
+)
+  local line
+  while IFS= read -r line; do
+    case "$line" in
+      OK|"") ;;
+      ERROR*) problem "${line#ERROR }" ;;
+      DRY*) say "[dry-run] ${line#DRY }" ;;
+      DONE*) say "settings: ${line#DONE }"; changed=1 ;;
+    esac
+  done <<<"$res"
+}
+
+# ---------- systemd timer (Linux) ----------
+user_bus() {
+  [ "$(uname -s)" = Linux ] && command -v systemctl >/dev/null || return 1
+  [ -n "${XDG_RUNTIME_DIR:-}" ] || export XDG_RUNTIME_DIR=/run/user/$(id -u)
+  systemctl --user show-environment >/dev/null 2>&1
+}
+
+install_timer() {
+  user_bus || { say "no systemd user manager here; skipping the timer (the SessionStart hook still syncs)"; return 0; }
+  local u
+  for u in skill-sync.service skill-sync.timer; do
+    local want; want=$(sed "s#@SKILLS_REPO@#$REPO#g" "$REPO/systemd/$u")
+    if [ -f "$UNIT_DIR/$u" ] && [ "$(cat "$UNIT_DIR/$u")" = "$want" ]; then continue; fi
+    act "write $UNIT_DIR/$u" && mkdir -p "$UNIT_DIR" && printf '%s\n' "$want" >"$UNIT_DIR/$u" && say "wrote $u" && changed=1
+  done
+  if [ "$DRY" = 0 ]; then
+    systemctl --user daemon-reload
+    systemctl --user is-enabled --quiet skill-sync.timer 2>/dev/null || { systemctl --user enable --now skill-sync.timer >/dev/null 2>&1 && say "enabled skill-sync.timer"; }
+  fi
+  if [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" != yes ]; then
+    problem "linger is off: the timer stops when your last login ends and does not start after a reboot. An admin can run: sudo loginctl enable-linger $(id -un)"
+  fi
+}
+
+uninstall_timer() {
+  user_bus || return 0
+  if [ -f "$UNIT_DIR/skill-sync.timer" ]; then
+    act "disable and remove skill-sync.timer" || return 0
+    systemctl --user disable --now skill-sync.timer >/dev/null 2>&1
+    rm -f "$UNIT_DIR/skill-sync.timer" "$UNIT_DIR/skill-sync.service"
+    systemctl --user daemon-reload
+    say "removed skill-sync timer"
+  fi
+}
+
+# ---------- commands ----------
+report() {
+  local l
+  if [ "$QUIET" = 0 ]; then for l in "${out[@]+"${out[@]}"}"; do echo "$l"; done; fi
+  for l in "${warn[@]+"${warn[@]}"}"; do echo "warning: $l"; done
+}
+
+finish_state() {
+  local result=ok; [ ${#warn[@]} -gt 0 ] && result=warnings
+  state_set last_run="$(date -u +%FT%TZ)" last_result="$result" \
+    last_messages="$(printf '%s\n' "${out[@]+"${out[@]}"}" "${warn[@]+"${warn[@]}"}" | sed '/^$/d' | tail -n 20)"
+}
+
+cmd_sync() {
+  take_lock $((WAIT_LOCK)) || { [ "$QUIET" = 1 ] || echo "another sync is running; skipped"; return 0; }
+  update_checkout
+  link_skills
+  link_bin
+  merge_settings install
+  finish_state
+  report
+}
+
+cmd_session_start() {
+  QUIET=1 FETCH_TIMEOUT=6 WAIT_LOCK=1
+  take_lock 1 || exit 0
+  update_checkout; link_skills; link_bin; merge_settings install; finish_state
+  local ctx=""
+  if [ "$changed" = 1 ]; then ctx+="claude-skills sync: $(printf '%s; ' "${out[@]+"${out[@]}"}") New or changed skills are available from the next conversation."$'\n'; fi
+  # warnings are passed on only when they differ from the last session start, so a known issue does not nag
+  local wtext=""; [ ${#warn[@]} -gt 0 ] && wtext=$(printf '%s; ' "${warn[@]}")
+  if [ -n "$wtext" ] && [ "$wtext" != "$(state_get last_session_warnings)" ]; then
+    ctx+="claude-skills sync warnings (mention them to the user briefly; details: skill-sync status): $wtext"$'\n'
+  fi
+  state_set last_session_warnings="$wtext"
+  [ -n "$ctx" ] || exit 0
+  python3 -I -c 'import json,sys; print(json.dumps({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":sys.stdin.read()}}))' <<<"$ctx"
+  exit 0
+}
+
+cmd_status() {
+  local head last_good
+  head=$(g rev-parse --short HEAD 2>/dev/null || echo none)
+  echo "repo:        $REPO ($(g symbolic-ref --quiet --short HEAD 2>/dev/null || echo detached) at $head)"
+  [ -n "$(g status --porcelain 2>/dev/null)" ] && echo "             uncommitted changes present (updates paused)"
+  local target; target=$(g rev-parse --verify --quiet "refs/remotes/origin/$BRANCH" 2>/dev/null || true)
+  if [ -n "$target" ]; then
+    echo "origin/main: ${target:0:7} (as of last fetch; ahead of local by $(g rev-list --count "HEAD..$target" 2>/dev/null || echo ?))"
+  else echo "origin/main: (not fetched or no remote)"; fi
+  echo "last good:   $(state_get last_good | cut -c1-10)"
+  local refused; refused=$(state_get last_refused); [ -n "$refused" ] && echo "last refused: ${refused:0:10} (signature check failed)"
+  echo "last run:    $(state_get last_run) ($(state_get last_result))"
+  state_get last_messages | sed 's/^/             /'
+  echo "signers:     $SIGNERS ($( [ -s "$SIGNERS" ] && grep -c . "$SIGNERS" || echo 0) key(s))"
+  local n=0 l; for l in "$SKILLS_DIR"/*; do [ -L "$l" ] && case "$(readlink "$l")" in "$REPO"/*|"$EXTERNAL_DIR"/*) n=$((n+1)) ;; esac; done
+  echo "skills:      $n linked into $SKILLS_DIR"
+  if user_bus; then echo "timer:       $(systemctl --user is-active skill-sync.timer 2>/dev/null) ($(systemctl --user list-timers skill-sync.timer --no-legend 2>/dev/null | awk '{print "next " $1 " " $2 " " $3}'))"; fi
+}
+
+cmd_doctor() {
+  local ok=1 v
+  check() { if eval "$2" >/dev/null 2>&1; then echo "ok    $1"; else echo "FAIL  $1${3:+ — $3}"; ok=0; fi; }
+  note() { if eval "$2" >/dev/null 2>&1; then echo "ok    $1"; else echo "note  $1${3:+ — $3}"; fi; }
+  check "git present" "command -v git"
+  v=$(git --version | awk '{print $3}')
+  check "git $v supports SSH signatures (2.34+)" "python3 -I -c 'import sys; a=[int(x) for x in sys.argv[1].split(\".\")[:2]]; sys.exit(0 if a>=[2,34] else 1)' $v"
+  check "python3 present" "command -v python3"
+  check "ssh-keygen present" "command -v ssh-keygen"
+  check "repo checkout at $REPO" "[ -d '$REPO/.git' ]"
+  check "trusted signers file $SIGNERS" "[ -s '$SIGNERS' ]" "see docs/SIGNING.md"
+  check "signers file is not inside the repo" "case '$(python3 -I -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$SIGNERS")' in '$REPO'/*) false;; *) true;; esac"
+  check "current commit is signed by a trusted key" "git -C '$REPO' -c gpg.format=ssh -c gpg.ssh.allowedSignersFile='$SIGNERS' verify-commit HEAD"
+  note "commit signing configured in this checkout" "[ -n \"\$(git -C '$REPO' config user.signingkey)\" ] && [ \"\$(git -C '$REPO' config gpg.format)\" = ssh ]" "see docs/SIGNING.md"
+  check "SessionStart hook in $SETTINGS" "grep -qF '$REPO/bin/skill-sync' '$SETTINGS'" "run: skill-sync install"
+  check "$BIN_DIR is on PATH" "case ':$PATH:' in *':$BIN_DIR:'*) true;; *) false;; esac"
+  note "tmux present (for spawn and sessions)" "command -v tmux"
+  note "claude CLI present" "command -v claude"
+  if user_bus; then
+    check "skill-sync.timer active" "systemctl --user is-active skill-sync.timer"
+    note "linger enabled (timer survives logout and reboot)" "[ \"\$(loginctl show-user $(id -un) -p Linger --value)\" = yes ]" "admin: sudo loginctl enable-linger $(id -un)"
+  fi
+  DRY=1 QUIET=1; link_skills; link_bin
+  local l; for l in "${warn[@]+"${warn[@]}"}"; do echo "warn  $l"; done
+  for l in "${out[@]+"${out[@]}"}"; do echo "todo  ${l#\[dry-run\] }"; done
+  [ $ok = 1 ]
+}
+
+cmd_install() {
+  take_lock 30 || die "another sync is running"
+  [ -s "$SIGNERS" ] || problem "no trusted signers file yet ($SIGNERS); updates will wait until it exists (docs/SIGNING.md)"
+  merge_settings install
+  link_skills
+  link_bin
+  [ "$NO_TIMER" = 1 ] || install_timer
+  finish_state
+  report
+  [ "$DRY" = 1 ] || echo "skill-sync installed for $REPO"
+}
+
+cmd_uninstall() {
+  take_lock 30 || die "another sync is running"
+  merge_settings uninstall
+  prune_links "$SKILLS_DIR" ""
+  prune_links "$BIN_DIR" ""
+  uninstall_timer
+  report
+  [ "$DRY" = 1 ] || echo "skill-sync removed (the repo checkout, external cache and state are kept: $EXTERNAL_DIR, $STATE_DIR)"
+}
+
+cmd_upstream_check() {
+  local m="$REPO/external/manifest.json"
+  python3 -I -c '
+import json, sys
+m = json.load(open(sys.argv[1]))
+for s in m.get("skills", []) + m.get("upstreams", []):
+    if s.get("repo") and s.get("ref"):
+        print("\t".join([s["name"], s["repo"], s["ref"], s.get("track", "HEAD"), "on" if s.get("enabled") else ("source" if "adapted" in s else "off")]))' "$m" |
+  while IFS=$'\t' read -r name repo ref track en; do
+    local up; up=$(GIT_TERMINAL_PROMPT=0 with_timeout 20 git ls-remote "$repo" "$track" 2>/dev/null | awk 'NR==1{print $1}')
+    if [ -z "$up" ]; then echo "$name ($en): could not reach $repo"
+    elif [ "$up" = "$ref" ]; then echo "$name ($en): pinned ${ref:0:12} is current"
+    else echo "$name ($en): pinned ${ref:0:12}, upstream $track is ${up:0:12}. Review: ${repo%.git}/compare/$ref...$up"; fi
+  done
+}
+
+cmd_verify() {
+  [ -s "$SIGNERS" ] || die "no trusted signers file at $SIGNERS (docs/SIGNING.md)"
+  if verify_range "" HEAD; then echo "all $(g rev-list --count HEAD) commits are signed by trusted keys"; return 0; fi
+  report; return 1
+}
+
+cmd=${1:-sync}; [ $# -gt 0 ] && shift
+for a in "$@"; do
+  case "$a" in
+    --dry-run) DRY=1 ;; --quiet) QUIET=1 ;; --offline) OFFLINE=1 ;; --no-timer) NO_TIMER=1 ;;
+    -h|--help) sed -n '2,21p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) die "unknown option: $a" ;;
+  esac
+done
+case "$cmd" in
+  sync) cmd_sync ;;
+  session-start) cmd_session_start ;;
+  status) cmd_status ;;
+  doctor) cmd_doctor ;;
+  install) cmd_install ;;
+  uninstall) cmd_uninstall ;;
+  upstream-check) cmd_upstream_check ;;
+  verify) cmd_verify ;;
+  -h|--help|help) sed -n '2,21p' "$self" | sed 's/^# \{0,1\}//' ;;
+  *) die "unknown command: $cmd (try --help)" ;;
+esac

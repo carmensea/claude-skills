@@ -1,0 +1,13 @@
+[Unit]
+Description=Sync Claude Code skills from the claude-skills repo
+Documentation=file://@SKILLS_REPO@/docs/SKILL-SYNC.md
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=@SKILLS_REPO@/bin/skill-sync sync --quiet
+Nice=10
+TimeoutStartSec=180
+# Hardening that does not get in the way of writing ~/.claude and the checkout
+NoNewPrivileges=true
+PrivateTmp=true
