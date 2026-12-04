@@ -51,6 +51,19 @@ has "a session ID is chosen up front" "--session-id [0-9a-f-]{36}" "$out"
 hasnt "no permission flags by default" "dangerously|permission-mode" "$out"
 out=$("$CS" spawn alpha --dry-run -- --permission-mode plan 2>&1); has "explicit extra flags are passed through" "--permission-mode plan" "$out"
 out=$("$CS" spawn alpha --no-rc --dry-run 2>&1); hasnt "--no-rc turns Remote Control off" "remote-control" "$out"
+
+# model: -m, then the project's own setting, then spawn_model (default sonnet); never for resume
+out=$("$CS" spawn alpha --dry-run 2>&1); has "new conversations default to spawn_model (sonnet)" "--model sonnet" "$out"
+out=$("$CS" spawn alpha -m opus --dry-run 2>&1); has "-m picks the model" "--model opus" "$out"; hasnt "-m replaces the default" "--model sonnet" "$out"
+out=$("$CS" spawn alpha --dry-run -- --model haiku 2>&1); n=$(grep -o -- '--model' <<<"$out" | grep -c .)
+[ "$n" = 1 ] && has "a --model after -- is used as given, once" "--model haiku" "$out" || bad "--model after --" "$out"
+mkdir -p "$T/roots/proj/beta/.claude"; echo '{"model": "haiku"}' > "$T/roots/proj/beta/.claude/settings.json"
+out=$("$CS" spawn "$T/roots/proj/beta" --dry-run 2>&1); hasnt "a project's own model setting is not overridden" "--model" "$out"; has "and the reason is shown" "model: haiku, from the project" "$out"
+rm -rf "$T/roots/proj/beta/.claude"
+out=$(ANTHROPIC_MODEL=opus "$CS" spawn alpha --dry-run 2>&1); hasnt "ANTHROPIC_MODEL is respected" "--model" "$out"
+printf 'spawn_model=\n' >> "$CLAUDE_SKILLS_CONFIG/config"
+out=$("$CS" spawn alpha --dry-run 2>&1); hasnt "an empty spawn_model leaves the choice to Claude" "--model" "$out"
+sed '/^spawn_model=/d' "$CLAUDE_SKILLS_CONFIG/config" > "$T/cfg" && cat "$T/cfg" > "$CLAUDE_SKILLS_CONFIG/config"
 out=$("$CS" spawn alpha -w feat --dry-run 2>&1); has "-w outside a repo is refused" "needs a git repository" "$out"
 
 # real launches against the private tmux server

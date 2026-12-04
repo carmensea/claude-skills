@@ -89,6 +89,6 @@ claude-sessions list
 
 | Symptom | Fix |
 |---|---|
-| A new conversation stops at a prompt to pick a model or set up usage credits | No default model is set, so Claude Code uses the account's default. Set one in `~/.claude/settings.json` (`"model": "opus"`) or with `/model`, or pass it for one conversation: `claude-sessions spawn <project> -- --model opus`. Resumed conversations keep their own model. |
+| A new conversation stops at a prompt to pick a model or set up usage credits | `/spawn` starts new conversations on `spawn_model` (default `sonnet`), unless you pass `-m <model>`, the project's `.claude/settings.json` names a model, or `ANTHROPIC_MODEL` is set. Set `spawn_model` in `~/.config/claude-skills/config` to a model your plan includes. Resumed and restored conversations always keep their own model. |
 | A conversation runs inside another tmux server (`tmux -L`/`-S`) | That counts as outside the shared session: `/move-chat` restarts it there with its history. |
 | A window shows a folder-trust prompt | The folder is new to Claude. Answer it in the window, or spawn with `--trust`. |

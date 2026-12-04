@@ -5,6 +5,8 @@ Usage:
   claude-sessions list [--all] [--json]          conversations, their folders, tmux windows and session IDs
   claude-sessions spawn <project|path> [options] [-- CLAUDE_ARGS...]
         -n NAME        window and conversation name (default: the project's folder name)
+        -m MODEL       model for this conversation (default: spawn_model in the config, "sonnet";
+                       a model set in the project's .claude/settings is left alone)
         -w [NAME]      start in a new git worktree (Claude's own --worktree)
         --create       create the folder first (only under your home folder)
         --trust        answer the folder-trust prompt for a folder Claude has not seen
@@ -58,7 +60,7 @@ def die(msg, code=1):
 
 
 def load_config():
-    cfg = {"tmux_session": "claude", "spawn_roots": "~/projects:~/code:~/src:~/experiments",
+    cfg = {"tmux_session": "claude", "spawn_roots": "~/projects:~/code:~/src:~/experiments", "spawn_model": "sonnet",
            "machine_label": socket.gethostname().split(".")[0].lower()}
     path = os.path.join(CONF_DIR, "config")
     if os.path.exists(path):
@@ -657,6 +659,41 @@ def cmd_list(a):
         print("outside tmux (lost if their terminal closes): %s. Run /move-chat inside them." % ", ".join(r["name"] or r["session_id"][:8] for r in outside))
 
 
+def project_model(path):
+    """A model set in the project's own Claude settings, from the folder up to its repository root."""
+    top = repo_root(path) or path
+    d = path
+    while True:
+        for f in ("settings.local.json", "settings.json"):
+            try:
+                m = json.load(open(os.path.join(d, ".claude", f))).get("model")
+            except Exception:
+                m = None
+            if m:
+                return m, os.path.join(d, ".claude", f)
+        if d == top or d == os.path.dirname(d):
+            return None, None
+        d = os.path.dirname(d)
+
+
+def spawn_model_args(a, path):
+    """--model for a new conversation, and a note saying where the choice came from. Order: -m/--model;
+    --model after --; the project's own settings or ANTHROPIC_MODEL (left to Claude); spawn_model in the config."""
+    if a.model:
+        return ["--model", a.model], "model: %s (-m)" % a.model
+    if any(x == "--model" or x.startswith("--model=") for x in a.claude_args):
+        return [], "model: as given after --"
+    m, where = project_model(path) if os.path.isdir(path) else (None, None)
+    if m:
+        return [], "model: %s, from the project's %s" % (m, where)
+    if os.environ.get("ANTHROPIC_MODEL"):
+        return [], "model: %s, from ANTHROPIC_MODEL" % os.environ["ANTHROPIC_MODEL"]
+    m = CFG.get("spawn_model", "").strip()
+    if not m or m in ("default", "none"):
+        return [], "model: Claude's default (spawn_model is empty)"
+    return ["--model", m], "model: %s (spawn_model)" % m
+
+
 def cmd_spawn(a):
     os.makedirs(STATE_DIR, exist_ok=True)
     path = resolve_project(a.project, create=a.create, dry=a.dry_run)
@@ -670,11 +707,13 @@ def cmd_spawn(a):
             "there first (claude-sessions spawn %s --trust), then retry with -w." % path)
     if not trusted(path) and not a.trust:
         notes.append("Claude has not been told to trust this folder yet; it will ask once")
+    margs, mnote = spawn_model_args(a, path)
+    notes.append(mnote)
     base = a.name or os.path.basename(path)
     if a.worktree:
         base = "%s-%s" % (base, a.worktree)
     launch(path, base, label=None if not a.name else "%s · %s" % (CFG["machine_label"], slug(a.name)),
-           extra=a.claude_args, trust=a.trust, rc=not a.no_rc, worktree=a.worktree, wait=not a.no_wait,
+           extra=margs + list(a.claude_args), trust=a.trust, rc=not a.no_rc, worktree=a.worktree, wait=not a.no_wait,
            dry=a.dry_run, notes=notes)
 
 
@@ -897,7 +936,7 @@ def main(argv):
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog="\n".join(__doc__.split("\n")[2:]))
     sp = ap.add_subparsers(dest="cmd")
     p = sp.add_parser("list"); p.add_argument("--all", action="store_true"); p.add_argument("--json", action="store_true")
-    p = sp.add_parser("spawn"); p.add_argument("project"); p.add_argument("-n", "--name")
+    p = sp.add_parser("spawn"); p.add_argument("project"); p.add_argument("-n", "--name"); p.add_argument("-m", "--model")
     p.add_argument("-w", "--worktree", nargs="?", const="", default=None)
     for f in ("--create", "--trust", "--no-rc", "--no-wait", "--dry-run"):
         p.add_argument(f, action="store_true")

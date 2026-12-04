@@ -54,7 +54,7 @@ Plain bash and Python 3, no dependencies beyond git, tmux and the Claude CLI. Ru
 
 | Command | Does |
 |---|---|
-| `/spawn <project or path>` | new conversation in its own tmux window, Remote Control on. `-n name`, `-w [name]` (new git worktree), `--create` (new folder under your home), `--trust` (answer the folder-trust prompt) |
+| `/spawn <project or path>` | new conversation in its own tmux window, Remote Control on, on Sonnet unless the project sets a model. `-m model`, `-n name`, `-w [name]` (new git worktree), `--create` (new folder under your home), `--trust` (answer the folder-trust prompt) |
 | `/move-chat` | move this conversation into the shared tmux session (restarts it with the same history if it isn't in tmux) |
 | "which conversations are running?" | the `sessions` skill: list, attach, resume, close, restore |
 | `/status-report [project]` | a status page since the last report, with numbered questions |

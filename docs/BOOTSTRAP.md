@@ -63,7 +63,7 @@ Without it, the SessionStart hook still syncs whenever a conversation starts.
 | File | Holds |
 |---|---|
 | `allowed_signers` | public keys whose commits this machine accepts |
-| `config` | `KEY=VALUE` lines: `update_policy` (`approve`, `auto` or `manual`), `manage_hook` (`yes`/`no`), `machine_label` (prefix for conversation names, default the hostname), `tmux_session` (default `claude`), `spawn_roots` (colon-separated folders `/spawn` searches, default `~/projects:~/code:~/src:~/experiments`) |
+| `config` | `KEY=VALUE` lines: `update_policy` (`approve`, `auto` or `manual`), `manage_hook` (`yes`/`no`), `machine_label` (prefix for conversation names, default the hostname), `tmux_session` (default `claude`), `spawn_roots` (colon-separated folders `/spawn` searches, default `~/projects:~/code:~/src:~/experiments`), `spawn_model` (model for new `/spawn` conversations, default `sonnet`; empty leaves it to Claude) |
 | `projects` | aliases for `/spawn`: one `name /path` per line, checked first |
 | anything else | your own notes about this machine; nothing here is read by sync |
 
