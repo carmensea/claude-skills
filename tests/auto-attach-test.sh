@@ -1,19 +1,17 @@
 #!/usr/bin/env bash
 # Tests for shell/auto-attach.bash: attaches only for interactive SSH/sudo terminals, never otherwise.
-# A stub tmux records whether it was called; `script` provides a real terminal where one is needed.
+# A stub tmux records whether it was called; `with_tty` (tests/lib/isolate.sh) provides a real terminal where one is needed.
 # Isolation: tests/lib/isolate.sh; the shells under test get PATH=$T/stub only and a private
 # TMUX_TMPDIR, so the real tmux server can never be reached, even in the "tmux missing" case.
 set -u
 . "$(dirname "$0")/lib/isolate.sh"
 # The shells under test get an even smaller PATH: only $T/stub, where the fake tmux lives.
-case "$(script --version 2>&1)" in *util-linux*) ;; *) script -q /dev/null true </dev/null >/dev/null 2>&1 || { echo "skip: script(1) unusable here"; exit 0; } ;; esac
 printf '#!/bin/sh\necho "$*" > "%s/called"\n' "$T" > "$T/stub/tmux"
 chmod +x "$T/stub/tmux"
 BASH_BIN=$(command -v bash)
 pass=0 fail=0
 ok() { echo "ok   $1"; pass=$((pass+1)); }
 bad() { echo "FAIL $1${2:+ ($2)}"; fail=$((fail+1)); }
-command -v script >/dev/null || { echo "skip: no script(1)"; exit 0; }
 
 # run <name> <expect attach: yes|no> <tty: tty|notty> <mode: i (interactive) | c (command)> [VAR=value ...]
 run() {

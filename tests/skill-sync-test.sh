@@ -8,6 +8,9 @@ pass=0 fail=0
 ok() { echo "ok   $1"; pass=$((pass+1)); }
 bad() { echo "FAIL $1"; [ -n "${2:-}" ] && printf '%s\n' "$2" | sed 's/^/     /'; fail=$((fail+1)); }
 check() { local name=$1; shift; if "$@" >/dev/null 2>&1; then ok "$name"; else bad "$name"; fi; }
+# capture first, then search: `cmd | grep -q` closes the pipe early, and where SIGPIPE is ignored
+# (macOS CI) the writer prints "Broken pipe"
+status_has() { local st; st=$("$SS" status 2>&1); grep -q -- "$1" <<<"$st"; }
 
 # keys: one trusted, one not
 ssh-keygen -q -t ed25519 -N '' -C trusted -f "$T/trusted"
@@ -167,7 +170,7 @@ add_skill kappa; pend=$(git -C "$T/work" rev-parse HEAD); before=$(head_of)
 out=$("$SS" sync 2>&1)
 [ "$(head_of)" = "$before" ] && grep -q 'waiting for approval' <<<"$out" && ok "approve: a verified update is found but not applied" || bad "approve: staged only" "$out"
 check "approve: the new skill is not linked before approval" test ! -e "$HOME/.claude/skills/kappa"
-"$SS" status | grep -q "pending:     ${pend:0:12}" && ok "approve: status shows the pending update" || bad "approve: status pending" "$("$SS" status)"
+status_has "pending:     ${pend:0:12}" && ok "approve: status shows the pending update" || bad "approve: status pending" "$("$SS" status)"
 out=$("$SS" session-start 2>/dev/null)
 python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert sys.argv[2] in d["systemMessage"]; assert "Do not apply it yourself" in d["hookSpecificOutput"]["additionalContext"]' "$out" "${pend:0:12}" \
   && ok "approve: session start tells the user and tells Claude not to apply it" || bad "approve: session-start notice" "$out"
@@ -182,7 +185,7 @@ out=$("$SS" apply deadbeef1 --yes 2>&1); [ "$(head_of)" = "$before" ] && grep -q
 out=$("$SS" apply "${pend:0:12}" --yes --dry-run 2>&1); [ "$(head_of)" = "$before" ] && grep -q 'would apply 1 verified' <<<"$out" && ok "apply --dry-run changes nothing" || bad "apply dry-run" "$out"
 out=$("$SS" apply "${pend:0:12}" --yes 2>&1)
 [ "$(head_of)" = "$pend" ] && [ -L "$HOME/.claude/skills/kappa" ] && ok "apply --yes fast-forwards to exactly the approved commit and links it" || bad "apply" "$out"
-"$SS" status | grep -q '^pending:' && bad "pending cleared after apply" || ok "pending is cleared after apply"
+status_has '^pending:' && bad "pending cleared after apply" || ok "pending is cleared after apply"
 
 set_policy manual
 add_skill lambda; o_before=$(git -C "$T/repo" rev-parse origin/main)
@@ -196,8 +199,9 @@ out=$("$SS" sync 2>&1); lam=$(git -C "$T/work" rev-parse HEAD)
 
 set_policy yolo
 out=$("$SS" status 2>&1); grep -q "policy:      approve" <<<"$out" && grep -q "unknown update_policy 'yolo'" <<<"$out" && ok "an unknown policy falls back to approve and says so" || bad "unknown policy" "$out"
-CLAUDE_SKILLS_UPDATE_POLICY=auto "$SS" status 2>&1 | grep -q 'policy:      auto ' && ok "CLAUDE_SKILLS_UPDATE_POLICY overrides the file" || bad "env override"
-rm -f "$HOME/.config/claude-skills/config"; "$SS" status | grep -q 'policy:      approve ' && ok "no config: the default policy is approve" || bad "default approve"
+out=$(CLAUDE_SKILLS_UPDATE_POLICY=manual "$SS" status 2>&1); grep -q 'policy:      manual ' <<<"$out" && ok "CLAUDE_SKILLS_UPDATE_POLICY can make the policy stricter" || bad "env tighten" "$out"
+out=$(CLAUDE_SKILLS_UPDATE_POLICY=auto "$SS" status 2>&1); grep -q 'policy:      approve ' <<<"$out" && grep -q 'can only make the policy stricter' <<<"$out" && ok "CLAUDE_SKILLS_UPDATE_POLICY can't loosen approve to auto" || bad "env loosen" "$out"
+rm -f "$HOME/.config/claude-skills/config"; status_has 'policy:      approve ' && ok "no config: the default policy is approve" || bad "default approve"
 
 set_policy auto 'manage_hook=no
 '
@@ -209,7 +213,7 @@ set_policy auto
 set_policy approve
 echo evil > "$T/work/README.evil"; push stranger "untrusted change"; ev=$(git -C "$T/work" rev-parse HEAD); before=$(head_of)
 out=$("$SS" sync 2>&1)
-grep -q 'refused' <<<"$out" && ! "$SS" status | grep -q '^pending:' && ok "approve: an untrusted update is refused, never offered for approval" || bad "untrusted not staged" "$out"
+grep -q 'refused' <<<"$out" && ! status_has '^pending:' && ok "approve: an untrusted update is refused, never offered for approval" || bad "untrusted not staged" "$out"
 out=$("$SS" apply "${ev:0:12}" --yes 2>&1); [ "$(head_of)" = "$before" ] && grep -q 'signature check failed' <<<"$out" && ok "apply refuses an untrusted commit even with --yes" || bad "apply untrusted" "$out"
 set_policy auto
 
@@ -229,14 +233,36 @@ gc -C "$T/repo" reset -q --hard "$latest"
 out=$("$SS" rollback "${latest:0:12}" --yes 2>&1); grep -q 'already at' <<<"$out" && ok "rollback to the current version does nothing" || bad "rollback current" "$out"
 out=$("$SS" rollback "${rb:0:12}" --yes 2>&1)
 [ "$(head_of)" = "$rb" ] && [ ! -e "$HOME/.claude/skills/nu" ] && [ -L "$HOME/.claude/skills/alpha" ] && ok "rollback --yes returns to exactly that version and relinks" || bad "rollback" "$out"
-"$SS" status | grep -q "^pinned:      ${rb:0:10}" && ok "status shows the pin" || bad "status pin" "$("$SS" status)"
+status_has "^pinned:      ${rb:0:10}" && ok "status shows the pin" || bad "status pin" "$("$SS" status)"
 out=$("$SS" rollback "${latest:0:12}" --yes 2>&1); [ "$(head_of)" = "$rb" ] && grep -q 'not an earlier version' <<<"$out" && ok "rollback never moves forward" || bad "rollback forward" "$out"
 out=$("$SS" sync 2>&1)
 [ "$(head_of)" = "$rb" ] && grep -q 'pinned by rollback' <<<"$out" && ok "auto policy: a pinned machine does not move forward on sync" || bad "pin holds on sync" "$out"
 out=$("$SS" session-start 2>/dev/null); [ "$(head_of)" = "$rb" ] && grep -q 'waiting for approval' <<<"$out" && ok "auto policy: session start announces the newer update but stays pinned" || bad "pin holds on session-start" "$out"
 "$SS" apply "${latest:0:12}" --yes >/dev/null 2>&1
-[ "$(head_of)" = "$latest" ] && [ -L "$HOME/.claude/skills/nu" ] && ! "$SS" status | grep -q '^pinned:' && ok "apply moves forward again and clears the pin" || bad "apply clears pin"
+[ "$(head_of)" = "$latest" ] && [ -L "$HOME/.claude/skills/nu" ] && ! status_has '^pinned:' && ok "apply moves forward again and clears the pin" || bad "apply clears pin"
 add_skill xi; "$SS" sync >/dev/null 2>&1; [ -L "$HOME/.claude/skills/xi" ] && ok "after the pin is cleared, auto applies updates again" || bad "auto resumes"
+
+# ---------- revoking a key, and checkpoints ----------
+SIG="$HOME/.config/claude-skills/allowed_signers"; cp "$SIG" "$T/signers.orig"
+ssh-keygen -q -t ed25519 -N '' -C rotated -f "$T/rotated"
+cpt=$(head_of)
+echo "new namespaces=\"git\" $(cut -d' ' -f1,2 "$T/rotated.pub")" > "$SIG"     # revoke tester, trust the new key
+out=$("$SS" verify 2>&1); rc=$?
+[ $rc != 0 ] && grep -q 'not signed by a trusted key' <<<"$out" && ok "revoking a key invalidates the history it signed (no checkpoint)" || bad "revocation without checkpoint" "$out"
+printf '# last version I reviewed\n%s  reviewed on the laptop\nabc1234\n' "$cpt" > "$HOME/.config/claude-skills/trusted_commits"
+out=$("$SS" verify 2>&1) && grep -q 'after your checkpoints' <<<"$out" && ok "a checkpoint keeps the history up to it valid after revocation" || bad "checkpoint verify" "$out"
+mkdir -p "$T/work/skills/own/omicron"; printf -- '---\nname: omicron\ndescription: t\n---\n' > "$T/work/skills/own/omicron/SKILL.md"; push rotated "add omicron"
+"$SS" sync >/dev/null 2>&1; [ -L "$HOME/.claude/skills/omicron" ] && ok "commits signed by the new key on top of the checkpoint are applied" || bad "new key after checkpoint"
+after_rot=$(head_of)
+echo z > "$T/work/README.z"; push trusted "signed with the revoked key"
+out=$("$SS" sync 2>&1); [ "$(head_of)" = "$after_rot" ] && grep -q refused <<<"$out" && ok "new commits from the revoked key are refused, checkpoint or not" || bad "revoked key after checkpoint" "$out"
+out=$("$SS" rollback "${rb:0:12}" --dry-run 2>&1); grep -q 'would roll back' <<<"$out" && ok "rollback can still reach versions before the checkpoint" || bad "rollback before checkpoint" "$out"
+printf '%s\n' 0123456789012345678901234567890123456789 >> "$HOME/.config/claude-skills/trusted_commits"
+out=$("$SS" doctor 2>&1); grep -q 'lists 2 full commit id(s); only 1 are in this checkout' <<<"$out" && ok "doctor reports checkpoints missing from the checkout" || bad "doctor checkpoints" "$out"
+cp "$SIG" "$T/repo/signers-in-repo"
+out=$(CLAUDE_SKILLS_SIGNERS="$T/repo/signers-in-repo" "$SS" verify 2>&1); [ $? != 0 ] && grep -q 'inside the repo' <<<"$out" && ok "a signers file inside the repo is never used" || bad "signers inside repo" "$out"
+rm -f "$T/repo/signers-in-repo" "$HOME/.config/claude-skills/trusted_commits"; cp "$T/signers.orig" "$SIG"
+gc -C "$T/work" reset -q --hard "$after_rot"; gc -C "$T/work" push -q -f origin main; git -C "$T/repo" fetch -q -f origin
 
 # the timer path never reaches a real systemd: the sandbox's systemctl guard refuses and records it
 # expect_blocked <name> <allowed regex>: the calls the guards refused must all match, then are cleared

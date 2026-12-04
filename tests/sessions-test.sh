@@ -31,6 +31,8 @@ out=$("$CS" spawn alpha --dry-run 2>&1); has "finds a project by name" "folder: 
 out=$("$CS" spawn alpha2 --dry-run 2>&1); has "finds a project two levels down" "group/alpha2" "$out"
 out=$("$CS" spawn beta --dry-run 2>&1); has "exact-case match wins over a case-insensitive one" "folder: +$T/roots/proj/beta$" "$out"
 out=$("$CS" spawn BETA --dry-run 2>&1); has "ambiguous name lists the candidates" "matches several folders" "$out"
+mkdir -p "$T/roots/proj/MixedCase"
+out=$("$CS" spawn mixedcase --dry-run 2>&1); has "a folder is reported with its real spelling, once (case-insensitive disks too)" "folder: +$T/roots/proj/MixedCase$" "$out"
 out=$("$CS" spawn repo --dry-run 2>&1); has "a repository root wins over a same-named folder inside it" "folder: +$T/roots/apps/repo$" "$out"
 echo "BETA $T/roots/apps/Beta" > "$CLAUDE_SKILLS_CONFIG/projects"
 out=$("$CS" spawn beta --dry-run 2>&1); has "an alias wins" "folder: +$T/roots/apps/Beta$" "$out"
@@ -72,6 +74,15 @@ sid=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["sessions"]; p
 printf '{"pid": %s, "sessionId": "%s", "cwd": "%s", "name": "box · alpha", "status": "idle"}\n' "${cpid:-$pid}" "$sid" "$T/roots/apps/alpha" > "$HOME/.claude/sessions/x.json"
 out=$("$CS" list 2>&1); has "list maps a conversation to its window" "claude:alpha +idle +box · alpha" "$out"
 out=$("$CS" resume alpha 2>&1); has "resume refuses a running conversation" "still running" "$out"
+
+# a conversation inside another tmux server (TMUX points elsewhere) must not steer claude-sessions to that server
+printf '#!/bin/sh\necho "${TMUX:-unset}" >> "%s/tmux-env"\nexec "%s/guard/tmux" "$@"\n' "$T" "$T" > "$T/stub/tmux"; chmod +x "$T/stub/tmux"
+TMUX="$T/other-server,1,0" "$CS" list >/dev/null 2>&1
+grep -qv '^unset$' "$T/tmux-env" && bad "TMUX of another server is ignored" "$(sort -u "$T/tmux-env")" || ok "TMUX of another server is ignored"
+: > "$T/tmux-env"; dflt="$TMUX_DIR/tmux-$(id -u)/default"
+TMUX="$dflt,1,0" "$CS" list >/dev/null 2>&1
+grep -q "^$dflt,1,0$" "$T/tmux-env" && ok "TMUX of the default server is kept (attach can switch the client)" || bad "default TMUX kept" "$(sort -u "$T/tmux-env")"
+rm -f "$T/stub/tmux" "$T/tmux-env"
 
 # adopt moves a window from another session without restarting it
 tmux new-session -d -s other -n x "sleep 600"

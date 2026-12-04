@@ -38,6 +38,23 @@ out=$(cd "$T/evil-clone" && bash -c "$(sed "s#cd ~/projects/claude-skills#cd '$T
 mv "$C/allowed_signers" "$T/signers.off"; out=$(bash -c "$verify_cmd" 2>&1); [ $? != 0 ] && ok "documented check fails closed without allowed_signers" || bad "check: no signers" "$out"
 mv "$T/signers.off" "$C/allowed_signers"
 
+# the checkpoint variant: after revoking the key that signed the history
+cp_cmd=$(awk '/verify-checkpoint-command:start/{f=1;next} /verify-checkpoint-command:end/{f=0} f' "$SRC/docs/VERIFY.md" | sed '/^```/d')
+[ -n "$cp_cmd" ] && ok "VERIFY.md contains the checkpoint command" || bad "VERIFY.md checkpoint command"
+cp "$C/allowed_signers" "$T/signers.keep"; ssh-keygen -q -t ed25519 -N '' -f "$T/newkey"
+echo "new namespaces=\"git\" $(cut -d' ' -f1,2 "$T/newkey.pub")" > "$C/allowed_signers"
+out=$(bash -c "$verify_cmd" 2>&1); [ $? != 0 ] && ok "after revocation the plain check rejects the old history" || bad "plain check after revocation" "$out"
+out=$(bash -c "$cp_cmd" 2>&1); [ $? != 0 ] && grep -q 'STOP: no checkpoints' <<<"$out" && ok "checkpoint check fails closed without a checkpoints file" || bad "checkpoint: no file" "$out"
+printf '%s\n' 0123456789012345678901234567890123456789 > "$C/trusted_commits"
+out=$(bash -c "$cp_cmd" 2>&1); [ $? != 0 ] && grep -q 'not in this clone' <<<"$out" && ok "checkpoint check stops on a checkpoint missing from the clone" || bad "checkpoint: missing" "$out"
+printf '%s  reviewed\n' "$(git -C "$R" rev-parse HEAD)" > "$C/trusted_commits"
+out=$(bash -c "$cp_cmd" 2>&1); [ $? = 0 ] && grep -q 'OK: all 0 commit(s) after your checkpoints' <<<"$out" && ok "checkpoint check passes history up to the checkpoint" || bad "checkpoint: pass" "$out"
+echo n > "$R/new-file"; gc -C "$R" add new-file; git -c user.name=t -c user.email=t@example.com -c gpg.format=ssh -c user.signingkey="$T/newkey.pub" -C "$R" commit -q -S -m "new key"
+out=$(bash -c "$cp_cmd" 2>&1); [ $? = 0 ] && grep -q 'OK: all 1 commit(s)' <<<"$out" && ok "checkpoint check accepts new-key commits after the checkpoint" || bad "checkpoint: new key" "$out"
+echo o > "$R/old-file"; gc -C "$R" add old-file; gc -C "$R" commit -q -S -m "revoked key, after the checkpoint"
+out=$(bash -c "$cp_cmd" 2>&1); [ $? != 0 ] && grep -q 'STOP: 1 commit(s) after your checkpoints' <<<"$out" && ok "checkpoint check rejects the revoked key after the checkpoint" || bad "checkpoint: revoked after" "$out"
+git -C "$R" reset -q --hard origin/main; rm -f "$C/trusted_commits"; cp "$T/signers.keep" "$C/allowed_signers"
+
 # ---------- an existing, lived-in setup ----------
 mkdir -p "$HOME/.claude/skills/spawn" "$HOME/.claude/skills/mine" "$HOME/.claude/skills/synced/acct" "$HOME/.claude/agents" \
          "$HOME/.claude/commands" "$HOME/.local/bin" "$HOME/dotfiles" "$HOME/code/app/.claude"

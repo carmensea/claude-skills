@@ -46,7 +46,7 @@ Use plain words. Leave out anything without news. Schema: [references/report-sch
 1. Append the new report to `reports.json`. Never rewrite an earlier report; correct one only with a note.
 2. Put images under `media/<YYYY-MM-DD>/`, at most about 6, at most 720 px wide.
 3. Publish [assets/status-page.html](assets/status-page.html) as `index.html` with `reports.json` and the new media, always to the same page:
-   - **Claude artifacts connector available:** first time, create a private artifact with these files and save its slug and URL to `page`. Later, republish to that slug with the updated `reports.json` and new media only. For the answers form, the page needs a database: check `describe_capabilities` first; without one the page hides the submit button and the one-line reply is the answer path.
+   - **Claude artifacts connector available:** the publishing tool may refuse files outside the working folder, so copy the page files to your temporary or scratch folder first and publish the copies. First time, create a private artifact with these files and save its slug and URL to `page`. Later, republish to that slug with the updated `reports.json` and new media only. For the answers form, the page needs a database: check `describe_capabilities` first; without one the page hides the submit button and the one-line reply is the answer path.
    - **Otherwise:** write the same files to `~/.local/state/status-report/<project>/site/`, which opens in a browser.
 4. In chat, send the short horizon and its questions, then the page link.
 

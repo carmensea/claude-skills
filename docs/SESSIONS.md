@@ -84,3 +84,11 @@ claude-sessions list
 - In another tmux session: `claude-sessions adopt <session>:<window>`. It moves the window with `tmux move-window` and does not restart Claude.
 - In a plain terminal: run `/move-chat` inside it. It stops that process and resumes the same conversation in a new window, which takes a few seconds. Remote Control comes back under the same name.
 - Without stopping it: `claude-sessions resume <id> --fork` makes a copy with a new session ID in tmux. Close the original when convenient.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| A new conversation stops at a prompt to pick a model or set up usage credits | No default model is set, so Claude Code uses the account's default. Set one in `~/.claude/settings.json` (`"model": "opus"`) or with `/model`, or pass it for one conversation: `claude-sessions spawn <project> -- --model opus`. Resumed conversations keep their own model. |
+| A conversation runs inside another tmux server (`tmux -L`/`-S`) | That counts as outside the shared session: `/move-chat` restarts it there with its history. |
+| A window shows a folder-trust prompt | The folder is new to Claude. Answer it in the window, or spawn with `--trust`. |

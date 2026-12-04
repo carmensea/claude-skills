@@ -16,7 +16,7 @@
 #   upstream-check                           compare pinned external sources with upstream (read-only)
 #   verify                                   check that every commit in the checkout is signed by a trusted key
 #
-# Update policy (update_policy= in ~/.config/claude-skills/config, or $CLAUDE_SKILLS_UPDATE_POLICY):
+# Update policy (update_policy= in ~/.config/claude-skills/config; $CLAUDE_SKILLS_UPDATE_POLICY can only make it stricter):
 #   auto     verified updates are applied automatically (hook, timer, sync)
 #   approve  updates are discovered and verified automatically, but applied only by `skill-sync apply` (default)
 #   manual   nothing is fetched automatically; `skill-sync sync` fetches and verifies, `apply` applies
@@ -40,6 +40,7 @@ SKILLS_DIR=$CLAUDE_DIR/skills
 SETTINGS=$CLAUDE_DIR/settings.json
 CONF_DIR=${CLAUDE_SKILLS_CONFIG:-$HOME/.config/claude-skills}
 SIGNERS=${CLAUDE_SKILLS_SIGNERS:-$CONF_DIR/allowed_signers}
+CHECKPOINTS=$CONF_DIR/trusted_commits   # full commit ids you vouch for; their history needs no signature check
 STATE_DIR=${CLAUDE_SKILLS_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/claude-skills}
 EXTERNAL_DIR=${CLAUDE_SKILLS_EXTERNAL:-${XDG_DATA_HOME:-$HOME/.local/share}/claude-skills/external}
 BIN_DIR=${CLAUDE_SKILLS_BIN:-$HOME/.local/bin}
@@ -53,13 +54,19 @@ AUTOMATIC=0 YES=0 SHOW_DIFF=0 NO_HOOK=0 APPLY_REF="" STAGE_ONLY=0
 
 # machine settings: KEY=VALUE lines in $CONF_DIR/config (never synced)
 conf_get() { [ -f "$CONF_DIR/config" ] || return 0; sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$CONF_DIR/config" | tail -n 1 | sed 's/[[:space:]]*$//'; }
-POLICY=${CLAUDE_SKILLS_UPDATE_POLICY:-$(conf_get update_policy)}
+POLICY=$(conf_get update_policy)
 POLICY_NOTE=""
 case "${POLICY:-}" in
   auto|approve|manual) ;;
   "") POLICY=approve ;;
   *) POLICY_NOTE="unknown update_policy '$POLICY' in $CONF_DIR/config; using approve"; POLICY=approve ;;
 esac
+# The environment can only tighten the policy (auto < approve < manual), never loosen it.
+policy_rank() { case "$1" in auto) echo 0 ;; approve) echo 1 ;; manual) echo 2 ;; *) echo -1 ;; esac; }
+if [ -n "${CLAUDE_SKILLS_UPDATE_POLICY:-}" ]; then
+  if [ "$(policy_rank "$CLAUDE_SKILLS_UPDATE_POLICY")" -ge "$(policy_rank "$POLICY")" ]; then POLICY=$CLAUDE_SKILLS_UPDATE_POLICY
+  else POLICY_NOTE="CLAUDE_SKILLS_UPDATE_POLICY=$CLAUDE_SKILLS_UPDATE_POLICY ignored: the environment can only make the policy stricter"; fi
+fi
 MANAGE_HOOK=$(conf_get manage_hook); case "${MANAGE_HOOK:-yes}" in no|false|0) MANAGE_HOOK=no ;; *) MANAGE_HOOK=yes ;; esac
 out=()      # lines to report
 warn=()     # problems the user should see
@@ -122,10 +129,21 @@ PY
 }
 
 # ---------- update the checkout: verified fast-forward only ----------
-verify_range() {   # verify_range <from> <to>: every commit in from..to (or all of <to> when from is empty)
+# checkpoints: full commit ids listed in $CHECKPOINTS that exist here. A checkpoint and everything before it
+# is trusted by its hash, so history signed by a key you later revoke stays valid up to the checkpoint.
+checkpoints() {
+  [ -f "$CHECKPOINTS" ] || return 0
+  local c; for c in $(awk '$1 ~ /^[0-9a-f]+$/ && length($1) == 40 { print $1 }' "$CHECKPOINTS"); do
+    g cat-file -e "$c^{commit}" 2>/dev/null && echo "$c"
+  done
+}
+verify_range() {   # verify_range <from> <to>: every commit in from..to (or all of <to> when from is empty), minus checkpointed history
   local c bad=0 range
+  case "$(python3 -I -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$SIGNERS")" in
+    "$REPO"/*) problem "the trusted signers file is inside the repo ($SIGNERS); refusing to use it"; return 1 ;;
+  esac
   if [ -n "$1" ]; then range="$1..$2"; else range="$2"; fi
-  for c in $(g rev-list "$range"); do
+  for c in $(g rev-list "$range" $(checkpoints | sed 's/^/^/')); do
     if ! g -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$SIGNERS" verify-commit "$c" >/dev/null 2>&1; then
       problem "commit ${c:0:10} is not signed by a trusted key ($(g log -1 --format='%an: %s' "$c" | cut -c1-60))"
       bad=1
@@ -613,6 +631,11 @@ cmd_doctor() {
   if [ "$MANAGE_HOOK" = yes ]; then check "SessionStart hook in $SETTINGS" "grep -qF '$REPO/bin/skill-sync' '$SETTINGS'" "run: skill-sync install"
   else echo "note  SessionStart hook not managed (manage_hook=no): updates are found by the timer or skill-sync sync"; fi
   echo "ok    update policy: $POLICY${POLICY_NOTE:+ — $POLICY_NOTE}"
+  if [ -f "$CHECKPOINTS" ]; then
+    local listed found; listed=$(grep -cE '^[[:space:]]*[0-9a-f]{40}([[:space:]]|$)' "$CHECKPOINTS"); found=$(checkpoints | grep -c .)
+    if [ "$listed" = "$found" ]; then echo "ok    $found trusted checkpoint(s) in $CHECKPOINTS"
+    else echo "warn  $CHECKPOINTS lists $listed full commit id(s); only $found are in this checkout (the others are ignored)"; fi
+  fi
   check "$BIN_DIR is on PATH" "case ':$PATH:' in *':$BIN_DIR:'*) true;; *) false;; esac"
   note "tmux present (for spawn and sessions)" "command -v tmux"
   note "claude CLI present" "command -v claude"
@@ -666,7 +689,13 @@ for s in m.get("skills", []) + m.get("upstreams", []):
 
 cmd_verify() {
   [ -s "$SIGNERS" ] || die "no trusted signers file at $SIGNERS (docs/SIGNING.md)"
-  if verify_range "" HEAD; then echo "all $(g rev-list --count HEAD) commits are signed by trusted keys"; return 0; fi
+  local cps n; cps=$(checkpoints)
+  n=$(g rev-list --count HEAD $(printf '%s\n' $cps | sed -n 's/^./^&/p'))
+  if verify_range "" HEAD; then
+    if [ -n "$cps" ]; then echo "all $n commits after your checkpoints ($(printf '%.12s ' $cps)) are signed by trusted keys"
+    else echo "all $n commits are signed by trusted keys"; fi
+    return 0
+  fi
   report; return 1
 }
 

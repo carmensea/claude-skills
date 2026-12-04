@@ -41,5 +41,20 @@ skill-sync status            # shows "last refused" if an update was rejected
 
 - **Don't edit files on github.com.** Web commits are signed by GitHub's own key, which isn't in your list, so every machine refuses them and everything after them.
 - **A refused update.** `skill-sync status` names it. Check the content, then re-sign it on a trusted machine (for example `git rebase --exec 'git commit --amend --no-edit -S' <last-good>`) and force-push.
-- **Rotating a key.** Add the new line, then end the old one with `valid-before="YYYYMMDD"` instead of deleting it, so commits it already signed still verify.
-- **Losing a machine.** Delete its line everywhere. If you suspect its key signed something malicious, review the history since the loss before trusting it again.
+- **Don't use `valid-before` to retire a key.** Git checks it against the commit date, which the signer writes, so whoever holds the old key can backdate new commits. Use a checkpoint (below).
+
+## Checkpoints, rotating and revoking keys
+
+`~/.config/claude-skills/trusted_commits` (local, never synced) lists commits you vouch for, one full 40-character id per line; `#` lines and text after the id are comments. A checkpoint and everything before it are trusted by commit id, which covers the whole history before it, so no signature is needed there. Every commit after a checkpoint must still be signed by a key in your current `allowed_signers`. `skill-sync verify`, `review`, `apply` and `rollback`, and the checkpoint check in VERIFY.md, all use it.
+
+**Rotating a key you still control** (a routine change):
+1. Make the new key and add its trust line on every machine.
+2. Sign the next commit with the new key and push it.
+3. On every machine, add the last commit signed by the old key to `trusted_commits`, then delete the old key's line. `skill-sync verify` should still pass.
+
+**Revoking a key that may be compromised:**
+1. On a machine you trust, find the last commit you reviewed yourself: `skill-sync status` shows "last good". On a machine with `update_policy=approve`, that's the version you last applied.
+2. On every machine, delete the key's line from `allowed_signers` and add that commit id to `trusted_commits`. Copy the id from the trusted machine (by hand, or over your own SSH login), never from the repository or a message.
+3. Everything the revoked key signed after the checkpoint is now refused: as updates, by `rollback`, by `verify` and by the VERIFY.md check. Nothing it signed is trusted unless it is at or before a commit you vouched for.
+4. If `origin/main` already has commits after the checkpoint signed by the revoked key, reset it from the trusted machine: `git push --force-with-lease origin <checkpoint>:main`. Then add new work on top, signed by a trusted key. Machines that never applied the bad commits move forward normally. A machine that did apply them shows "diverged": re-clone it, run the checkpoint check from VERIFY.md, then bootstrap.
+5. Give the affected machine a new key only after its account is clean, and check the new key's fingerprint the same way as the first one.

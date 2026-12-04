@@ -88,6 +88,17 @@ def run(args, check=False, timeout=30):
     return p
 
 
+def use_default_tmux_server():
+    """The shared session lives on the default tmux server. Inside another server (tmux -L/-S), TMUX points there,
+    and following it would look for, create or move windows on the wrong server. Treat that as outside tmux."""
+    t = os.environ.get("TMUX")
+    if not t:
+        return
+    default = os.path.join(os.environ.get("TMUX_TMPDIR") or "/tmp", "tmux-%d" % os.getuid(), "default")
+    if os.path.realpath(t.split(",")[0]) != os.path.realpath(default):
+        del os.environ["TMUX"]
+
+
 def tmux(*args, check=False):
     return run(["tmux", *args], check=check)
 
@@ -357,6 +368,7 @@ def resolve_project(arg, create=False, dry=False):
     for f in known_folders():
         if os.path.basename(f.rstrip("/")).lower() == name:
             cands.add(os.path.realpath(f))
+    cands = canonical_set(cands)
     if not cands:
         die("no project called '%s' found in %s or in past conversations. Give a path instead, "
             "or add an alias to %s" % (arg, CFG["spawn_roots"], alias_file))
@@ -373,6 +385,40 @@ def resolve_project(arg, create=False, dry=False):
     if len(cands) > 1:
         die("'%s' matches several folders; use a path or an alias:\n  %s" % (arg, "\n  ".join(sorted(cands))))
     return cands.pop()
+
+
+def true_case(path):
+    """The path as spelled on disk. On a case-insensitive filesystem (macOS by default) a lookup of
+    'myapp' succeeds for a folder named 'MyApp', and realpath keeps the spelling it was given."""
+    parts = path.strip("/").split("/")
+    cur = "/"
+    for part in parts:
+        try:
+            names = os.listdir(cur)
+        except OSError:
+            names = []           # traversable but not listable: keep the given spelling
+        if part not in names:
+            folded = [n for n in names if n.lower() == part.lower()]
+            if len(folded) == 1:
+                part = folded[0]
+        cur = os.path.join(cur, part)
+    return cur
+
+
+def canonical_set(paths):
+    """One entry per folder: real spelling, and duplicates (same device and inode) removed."""
+    seen, out = set(), set()
+    for p in sorted(paths):
+        p = true_case(os.path.realpath(p))
+        try:
+            st = os.stat(p)
+            key = (st.st_dev, st.st_ino)
+        except OSError:
+            key = p
+        if key not in seen:
+            seen.add(key)
+            out.add(p)
+    return out
 
 
 def validate_dir(path):
@@ -842,6 +888,7 @@ def cmd_feed(a):
 # ---------------------------------------------------------------- argument parsing
 def main(argv):
     import argparse
+    use_default_tmux_server()
     extra = []
     if "--" in argv:
         i = argv.index("--")

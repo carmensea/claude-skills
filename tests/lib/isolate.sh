@@ -107,8 +107,30 @@ __sandbox_exit() {
 }
 trap __sandbox_exit EXIT
 
-# with_tty <command line>: run it under a pseudo-terminal (util-linux script on Linux, BSD script on macOS)
+# with_tty <command line>: run it with a pseudo-terminal as its controlling terminal, feeding it this
+# function's stdin. python3 rather than script(1): BSD script refuses to start when its own stdin is not
+# a terminal (CI), and the two script(1) dialects differ. Output goes to stdout; 30-second limit.
 with_tty() {
-  if script --version 2>/dev/null | grep -q util-linux; then script -qec "$1" /dev/null
-  else script -q /dev/null sh -c "$1"; fi
+  python3 -I -c '
+import fcntl, os, select, subprocess, sys, termios, time
+m, s = os.openpty()
+def pre():
+    os.setsid()
+    if hasattr(termios, "TIOCSCTTY"): fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+p = subprocess.Popen(["sh", "-c", sys.argv[1]], stdin=s, stdout=s, stderr=s, preexec_fn=pre, close_fds=True)
+os.close(s)
+data = b"" if os.isatty(0) else sys.stdin.buffer.read()
+if data: os.write(m, data)
+end = time.time() + 30
+while time.time() < end:
+    r, _, _ = select.select([m], [], [], 0.2)
+    if r:
+        try: chunk = os.read(m, 4096)
+        except OSError: break
+        if not chunk: break
+        sys.stdout.buffer.write(chunk); sys.stdout.flush()
+    elif p.poll() is not None: break
+else:
+    p.kill()
+sys.exit(p.wait())' "$1"
 }

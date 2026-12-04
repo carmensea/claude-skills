@@ -103,6 +103,7 @@ skill-sync doctor                  # dependency and setup checks
 ```
 skill-sync rollback                # list earlier trusted versions
 skill-sync rollback <commit>       # go back on this machine and pin there; skill-sync apply <commit> undoes it
+# after revoking a signing key: put the last commit you reviewed in ~/.config/claude-skills/trusted_commits (docs/SIGNING.md)
 claude-sessions restore            # conversations after a reboot
 bin/bootstrap --uninstall          # remove everything bootstrap added (backups are kept)
 skill-sync uninstall               # remove only the hook, links and timer
