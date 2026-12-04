@@ -10,4 +10,5 @@ Nice=10
 TimeoutStartSec=180
 # Hardening that does not get in the way of writing ~/.claude and the checkout
 NoNewPrivileges=true
-PrivateTmp=true
+# No PrivateTmp: in a user service it needs a user namespace, where root-owned /etc/ssh config files
+# appear owned by "nobody" and ssh refuses them, so every fetch would fail.
