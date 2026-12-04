@@ -30,6 +30,20 @@ skill-sync apply 1a2b3c4d5e6f      # the commit shown by review; asks you to con
 
 It refuses to run without a terminal unless you pass `--yes`. Claude conversations are told about waiting updates once and told not to apply them, so the confirmation stays yours. The code in the checkout, including the hook that runs at every session start, is always the version you last approved.
 
+### Rolling back
+
+```
+skill-sync rollback                 # list earlier versions with their signers
+skill-sync rollback 1a2b3c4d5e6f    # go back to that version on this machine; asks you to confirm
+```
+
+`rollback` works offline and only on this machine. It refuses unless:
+- the version is older than the current one
+- every commit up to and including it is signed by a key this machine trusts *today*, so a key you have since revoked can't be rolled back to
+- the current version is on `origin/main`, so nothing unpushed is lost.
+
+It then pins the machine there: even under `auto`, newer verified updates are shown as waiting instead of applied. `skill-sync apply <commit>` moves forward again and clears the pin. To undo a bad change for every machine, push a signed revert instead.
+
 ## When it runs
 
 | Trigger | Where | Notes |
@@ -65,7 +79,8 @@ It refuses to run without a terminal unless you pass `--yes`. Claude conversatio
 skill-sync                 # sync now (applies only under the auto policy)
 skill-sync --dry-run       # show what would change
 skill-sync review [--diff] # an update waiting for approval
-skill-sync apply <commit>  # approve and apply it
+skill-sync apply <commit>  # approve and apply it (also clears a rollback pin)
+skill-sync rollback [<c>]  # list earlier trusted versions, or go back to one and pin it
 skill-sync status          # policy, versions, pending update, last run, last refusal, timer
 skill-sync doctor          # dependency and configuration checks
 skill-sync verify          # check every commit's signature

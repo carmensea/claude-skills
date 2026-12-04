@@ -48,6 +48,68 @@ Plain bash and Python 3, no dependencies beyond git, tmux and the Claude CLI. Ru
    ```
 6. **Start conversations** with `/spawn <project>` and manage them with `claude-sessions` ([docs/SESSIONS.md](docs/SESSIONS.md)).
 
+## Command reference
+
+**Skills** (type them in a Claude conversation, or just ask in plain words)
+
+| Command | Does |
+|---|---|
+| `/spawn <project or path>` | new conversation in its own tmux window, Remote Control on. `-n name`, `-w [name]` (new git worktree), `--create` (new folder under your home), `--trust` (answer the folder-trust prompt) |
+| `/move-chat` | move this conversation into the shared tmux session (restarts it with the same history if it isn't in tmux) |
+| "which conversations are running?" | the `sessions` skill: list, attach, resume, close, restore |
+| `/status-report [project]` | a status page since the last report, with numbered questions |
+| `/build-order <plan or feature>` | tickets, dependency waves and a critical path |
+| `/research-spike <idea>` | scope, research and plan large work before building |
+| "sync my skills" | the `skill-sync` skill: status, troubleshooting, publishing a skill |
+
+**Sessions** (`claude-sessions`, in a terminal)
+
+```
+claude-sessions list [--all]           # conversations, folders, tmux windows, session IDs
+claude-sessions spawn <project> [...]  # what /spawn runs; --dry-run shows the command
+claude-sessions attach [name]          # open the shared "claude" tmux session
+claude-sessions resume <name> [--fork] # reopen a stopped conversation in a new window
+claude-sessions close <name> --yes     # /exit it and close its window (transcript kept)
+claude-sessions adopt <tmux target>    # pull a running window into the shared session, no restart
+claude-sessions restore [--dry-run]    # after a reboot: reopen every registered conversation
+claude-sessions forget <name>          # drop it from the registry
+```
+
+**tmux** (prefix is the default `Ctrl-b`)
+
+| Keys | Does |
+|---|---|
+| `Ctrl-b d` | detach: everything keeps running |
+| `Ctrl-b w` | pick a window from a list |
+| `Ctrl-b n` / `p` / `0`–`9` | next / previous / numbered window |
+| `Ctrl-b ,` | rename the window |
+| `Ctrl-b [` then `q` | scroll back, then leave (or scroll with the mouse) |
+| `Ctrl-b m` | mouse on or off (hold Shift to select text when on) |
+| `tmux ls` | sessions; `touch ~/.no-auto-tmux` stops auto-attach on SSH |
+
+**Sync** (`skill-sync`)
+
+```
+skill-sync status                  # policy, version, pending update, pin, last run
+skill-sync review [--diff]         # the verified update waiting for you
+skill-sync apply <commit>          # apply it (asks to confirm)
+skill-sync                         # fetch, verify, link (applies only under update_policy=auto)
+skill-sync verify                  # every commit signed by a key you trust?
+skill-sync doctor                  # dependency and setup checks
+```
+
+**Recovery**
+
+```
+skill-sync rollback                # list earlier trusted versions
+skill-sync rollback <commit>       # go back on this machine and pin there; skill-sync apply <commit> undoes it
+claude-sessions restore            # conversations after a reboot
+bin/bootstrap --uninstall          # remove everything bootstrap added (backups are kept)
+skill-sync uninstall               # remove only the hook, links and timer
+```
+
+Settings backups are in `~/.local/state/claude-skills/backups/`. Everything else is in [docs/ROLLBACK.md](docs/ROLLBACK.md).
+
 ## Using this repo yourself
 
 Commit signatures tie every machine to the keys its owner trusts, so a copy of this repo needs a history signed by you:

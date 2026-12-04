@@ -21,6 +21,7 @@ Adding a skill:
 3. Run `skill-sync`. Other machines pick it up at their next session start or timer run. New skills load in the next conversation.
 
 Rules:
+- **Never run `skill-sync rollback <commit>` unless the user explicitly asks in this conversation to roll back to that commit.** Listing versions with `skill-sync rollback` (no commit) is fine.
 - **Never run `skill-sync apply`, and never pass `--yes`, unless the user explicitly asks in this conversation to apply that specific commit after seeing `skill-sync review`.** On machines with `update_policy=approve` or `manual`, applying is the user's decision. Tell them the command to run in their terminal: `skill-sync apply <commit>`.
 - Never change `update_policy` or `manage_hook` in `~/.config/claude-skills/config` on your own.
 - A warning like "already exists and is not managed" means a skill with that name was installed some other way. Don't delete it without asking.

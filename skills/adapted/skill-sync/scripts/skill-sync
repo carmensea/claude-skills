@@ -7,6 +7,7 @@
 #                                            link skills (default command)
 #   review [--diff] [--offline]              show a verified update that is waiting for approval
 #   apply <commit> [--yes] [--dry-run]       approve and apply a reviewed, verified update (asks to confirm)
+#   rollback [<commit>] [--yes] [--dry-run]  go back to an earlier trusted version and pin it (no commit: list them)
 #   session-start                            SessionStart hook: quick quiet sync, tells Claude what changed
 #   status                                   policy, versions, pending update, last run, links
 #   doctor                                   check dependencies, signing, hook, timer, collisions
@@ -169,9 +170,11 @@ update_checkout() {
     state_set last_refused="$target" pending=""
     return 0
   fi
-  local n; n=$(g rev-list --count "$head..$target")
-  if [ "$POLICY" != auto ] || [ "$STAGE_ONLY" = 1 ]; then
-    say "$n verified update(s) waiting for approval (policy: $POLICY): current ${head:0:7}, update ${target:0:7}. Review: skill-sync review   Apply: skill-sync apply ${target:0:12}"
+  local n pin; n=$(g rev-list --count "$head..$target")
+  pin=$(state_get pinned)
+  if [ -n "$pin" ] && [ "$pin" != "$head" ]; then state_set pinned=""; pin=""; fi   # moved on by hand: pin is stale
+  if [ "$POLICY" != auto ] || [ "$STAGE_ONLY" = 1 ] || [ -n "$pin" ]; then
+    say "$n verified update(s) waiting for approval (policy: $POLICY${pin:+, pinned by rollback}): current ${head:0:7}, update ${target:0:7}. Review: skill-sync review   Apply: skill-sync apply ${target:0:12}"
     state_set pending="$target" pending_count="$n" pending_from="$head"
     return 0
   fi
@@ -242,7 +245,50 @@ cmd_apply() {
   fi
   g merge --ff-only --quiet "$c" || die "fast-forward failed"
   say "applied: $n verified commit(s), now at ${c:0:12}"; changed=1
-  state_set last_good="$c" head="$c" pending=""   # anything newer is verified and staged by the next sync
+  state_set last_good="$c" head="$c" pending="" pinned=""   # anything newer is verified and staged by the next sync
+  link_skills; link_bin; settings_step; finish_state; report
+}
+
+# rollback: move back to an earlier version whose whole history is signed by trusted keys, and pin it
+# so automatic sync does not move forward again until `skill-sync apply` is run.
+cmd_rollback() {
+  local branch head c origin n
+  head=$(g rev-parse HEAD 2>/dev/null) || die "no git checkout at $REPO"
+  if [ -z "$APPLY_REF" ]; then
+    echo "current: ${head:0:12}  $(g log -1 --format='%s (%cr)' "$head")"
+    echo "earlier versions (G = signed by a trusted key; only those whose whole history is G can be used):"
+    g -c gpg.ssh.allowedSignersFile="$SIGNERS" log --skip=1 -n 20 --format='  %h %G? %GS  %cs  %s' "$head"
+    echo "roll back: skill-sync rollback <commit>      undo later: skill-sync apply <newer commit>"
+    return 0
+  fi
+  [ ${#APPLY_REF} -ge 7 ] || die "give at least 7 characters of the commit id"
+  take_lock 30 || die "another sync is running"
+  [ -s "$SIGNERS" ] || die "no trusted signers file at $SIGNERS"
+  branch=$(g symbolic-ref --quiet --short HEAD 2>/dev/null || echo detached)
+  [ "$branch" = "$BRANCH" ] || die "checkout is on '$branch', not $BRANCH"
+  [ -z "$(g status --porcelain --untracked-files=no)" ] || die "uncommitted changes in $REPO; commit or stash them first"
+  c=$(g rev-parse --verify --quiet "$APPLY_REF^{commit}") || die "unknown commit '$APPLY_REF' (list: skill-sync rollback)"
+  [ "$c" != "$head" ] || { echo "already at ${c:0:12}"; return 0; }
+  g merge-base --is-ancestor "$c" "$head" || die "${c:0:12} is not an earlier version of ${head:0:12} (to move forward: skill-sync apply)"
+  origin=$(g rev-parse --verify --quiet "refs/remotes/origin/$BRANCH" || true)
+  if [ -z "$origin" ] || ! g merge-base --is-ancestor "$head" "$origin"; then
+    die "the current version ${head:0:12} has commits that are not on origin/$BRANCH; push or save them first so rolling back loses nothing"
+  fi
+  verify_range "" "$c" || { report; die "${c:0:12} or a commit before it is not signed by a trusted key; nothing changed"; }
+  n=$(g rev-list --count "$c..$head")
+  if [ "$DRY" = 1 ]; then echo "[dry-run] would roll back $n commit(s): ${head:0:12} -> ${c:0:12}, and pin it"; return 0; fi
+  if [ "$YES" != 1 ]; then
+    if [ -t 0 ] && [ -t 1 ]; then
+      g log --format='  %h  %s' "$c..$head"
+      printf 'Undo these %s commit(s) on this machine and stay on %s until you apply an update? [y/N] ' "$n" "${c:0:12}"
+      local a; read -r a; case "$a" in y|Y|yes|YES) ;; *) echo "not rolled back"; return 1 ;; esac
+    else
+      die "rolling back needs your confirmation: run it in a terminal, or pass --yes"
+    fi
+  fi
+  g reset --keep --quiet "$c" || die "could not move the checkout; nothing changed"
+  say "rolled back $n commit(s): now at ${c:0:12}, pinned (newer verified updates wait for: skill-sync apply)"; changed=1
+  state_set last_good="$c" head="$c" pending="" pending_notified="" pinned="$c" rolled_back_from="$head"
   link_skills; link_bin; settings_step; finish_state; report
 }
 
@@ -539,6 +585,8 @@ cmd_status() {
   [ -n "$pend" ] && echo "pending:     ${pend:0:12} ($(state_get pending_count) verified commit(s) waiting: skill-sync review, then skill-sync apply ${pend:0:12})"
   echo "hook:        $([ "$MANAGE_HOOK" = yes ] && echo "managed in $SETTINGS" || echo "not managed (manage_hook=no)")"
   echo "last good:   $(state_get last_good | cut -c1-10)"
+  local pinned; pinned=$(state_get pinned)
+  [ -n "$pinned" ] && echo "pinned:      ${pinned:0:10} by rollback (from $(state_get rolled_back_from | cut -c1-10)); automatic updates wait until: skill-sync apply <commit>"
   local refused; refused=$(state_get last_refused); [ -n "$refused" ] && echo "last refused: ${refused:0:10} (signature check failed)"
   echo "last run:    $(state_get last_run) ($(state_get last_result))"
   state_get last_messages | sed 's/^/             /'
@@ -628,8 +676,8 @@ for a in "$@"; do
   case "$a" in
     --dry-run) DRY=1 ;; --quiet) QUIET=1 ;; --offline) OFFLINE=1 ;; --no-timer) NO_TIMER=1 ;;
     --yes) YES=1 ;; --diff) SHOW_DIFF=1 ;; --automatic) AUTOMATIC=1 ;; --no-hook) NO_HOOK=1 ;;
-    [0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) [ "$cmd" = apply ] && [ -z "$APPLY_REF" ] && APPLY_REF=$a || die "unexpected argument: $a" ;;
-    -h|--help) sed -n '2,30p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    [0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) case "$cmd" in apply|rollback) true ;; *) false ;; esac && [ -z "$APPLY_REF" ] && APPLY_REF=$a || die "unexpected argument: $a" ;;
+    -h|--help) sed -n '2,31p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option: $a" ;;
   esac
 done
@@ -637,6 +685,7 @@ case "$cmd" in
   sync) cmd_sync ;;
   review) cmd_review ;;
   apply) cmd_apply ;;
+  rollback) cmd_rollback ;;
   session-start) cmd_session_start ;;
   status) cmd_status ;;
   doctor) cmd_doctor ;;
@@ -644,6 +693,6 @@ case "$cmd" in
   uninstall) cmd_uninstall ;;
   upstream-check) cmd_upstream_check ;;
   verify) cmd_verify ;;
-  -h|--help|help) sed -n '2,30p' "$self" | sed 's/^# \{0,1\}//' ;;
+  -h|--help|help) sed -n '2,31p' "$self" | sed 's/^# \{0,1\}//' ;;
   *) die "unknown command: $cmd (try --help)" ;;
 esac

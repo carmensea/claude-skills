@@ -8,7 +8,8 @@
 | The hook in settings.json | set `manage_hook=no` in the same file, then `skill-sync` | our hook is removed; nothing else in settings.json changes |
 | Only the timer | `systemctl --user disable --now skill-sync.timer` | the hook still syncs at session start |
 | Only auto-attach | `touch ~/.no-auto-tmux` (temporary) or `bootstrap --uninstall` | |
-| A bad commit that was applied | revert it in a new signed commit and push | machines move forward to the revert |
+| A bad commit, on one machine, right now | `skill-sync rollback` (lists versions), then `skill-sync rollback <commit>` | that machine goes back to an earlier version whose whole history is trusted, and stays pinned there until `skill-sync apply <commit>`. Works offline. |
+| A bad commit, for every machine | revert it in a new signed commit and push | machines move forward to the revert (approve machines after you apply it) |
 | settings.json | copy back a backup from `~/.local/state/claude-skills/backups/` | |
 | An `adopt` into the shared session | `tmux move-window -s claude:<window> -t <session>:` | the window moves back without restarting |
 

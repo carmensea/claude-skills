@@ -213,6 +213,31 @@ grep -q 'refused' <<<"$out" && ! "$SS" status | grep -q '^pending:' && ok "appro
 out=$("$SS" apply "${ev:0:12}" --yes 2>&1); [ "$(head_of)" = "$before" ] && grep -q 'signature check failed' <<<"$out" && ok "apply refuses an untrusted commit even with --yes" || bad "apply untrusted" "$out"
 set_policy auto
 
+# ---------- rollback to an earlier trusted version ----------
+gc -C "$T/work" reset -q --hard "$before"; gc -C "$T/work" push -q -f origin main; git -C "$T/repo" fetch -q -f origin
+rb=$(head_of); add_skill mu; add_skill nu; "$SS" sync >/dev/null 2>&1; latest=$(head_of)
+[ "$latest" != "$rb" ] && [ -L "$HOME/.claude/skills/nu" ] && ok "rollback setup: auto applied two updates" || bad "rollback setup"
+out=$("$SS" rollback 2>&1); grep -q "^  ${rb:0:7} G tester" <<<"$out" && ok "rollback with no commit lists earlier versions and their signers" || bad "rollback list" "$out"
+out=$("$SS" rollback "${rb:0:12}" </dev/null 2>&1); [ "$(head_of)" = "$latest" ] && grep -q 'needs your confirmation' <<<"$out" && ok "rollback refuses without a terminal or --yes" || bad "rollback confirmation" "$out"
+out=$("$SS" rollback "${rb:0:12}" --yes --dry-run 2>&1); [ "$(head_of)" = "$latest" ] && grep -q 'would roll back 2 commit' <<<"$out" && ok "rollback --dry-run changes nothing" || bad "rollback dry-run" "$out"
+echo "other namespaces=\"git\" $(cut -d' ' -f1,2 "$T/stranger.pub")" > "$T/stranger-only"
+out=$(CLAUDE_SKILLS_SIGNERS="$T/stranger-only" "$SS" rollback "${rb:0:12}" --yes 2>&1)
+[ "$(head_of)" = "$latest" ] && grep -q 'nothing changed' <<<"$out" && ok "rollback refuses a version whose history is not signed by a trusted key" || bad "rollback untrusted" "$out"
+echo local > "$T/repo/README.local"; gc -C "$T/repo" add README.local; commit_as trusted "$T/repo" -m local
+out=$("$SS" rollback "${rb:0:12}" --yes 2>&1); grep -q 'not on origin/main' <<<"$out" && ok "rollback refuses while local commits are unpushed" || bad "rollback unpushed" "$out"
+gc -C "$T/repo" reset -q --hard "$latest"
+out=$("$SS" rollback "${latest:0:12}" --yes 2>&1); grep -q 'already at' <<<"$out" && ok "rollback to the current version does nothing" || bad "rollback current" "$out"
+out=$("$SS" rollback "${rb:0:12}" --yes 2>&1)
+[ "$(head_of)" = "$rb" ] && [ ! -e "$HOME/.claude/skills/nu" ] && [ -L "$HOME/.claude/skills/alpha" ] && ok "rollback --yes returns to exactly that version and relinks" || bad "rollback" "$out"
+"$SS" status | grep -q "^pinned:      ${rb:0:10}" && ok "status shows the pin" || bad "status pin" "$("$SS" status)"
+out=$("$SS" rollback "${latest:0:12}" --yes 2>&1); [ "$(head_of)" = "$rb" ] && grep -q 'not an earlier version' <<<"$out" && ok "rollback never moves forward" || bad "rollback forward" "$out"
+out=$("$SS" sync 2>&1)
+[ "$(head_of)" = "$rb" ] && grep -q 'pinned by rollback' <<<"$out" && ok "auto policy: a pinned machine does not move forward on sync" || bad "pin holds on sync" "$out"
+out=$("$SS" session-start 2>/dev/null); [ "$(head_of)" = "$rb" ] && grep -q 'waiting for approval' <<<"$out" && ok "auto policy: session start announces the newer update but stays pinned" || bad "pin holds on session-start" "$out"
+"$SS" apply "${latest:0:12}" --yes >/dev/null 2>&1
+[ "$(head_of)" = "$latest" ] && [ -L "$HOME/.claude/skills/nu" ] && ! "$SS" status | grep -q '^pinned:' && ok "apply moves forward again and clears the pin" || bad "apply clears pin"
+add_skill xi; "$SS" sync >/dev/null 2>&1; [ -L "$HOME/.claude/skills/xi" ] && ok "after the pin is cleared, auto applies updates again" || bad "auto resumes"
+
 # the timer path never reaches a real systemd: the sandbox's systemctl guard refuses and records it
 # expect_blocked <name> <allowed regex>: the calls the guards refused must all match, then are cleared
 # (anything else stays recorded and fails the suite at exit)
