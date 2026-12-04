@@ -13,6 +13,8 @@ check() { local name=$1; shift; if "$@" >/dev/null 2>&1; then ok "$name"; else b
 ssh-keygen -q -t ed25519 -N '' -C trusted -f "$T/trusted"
 ssh-keygen -q -t ed25519 -N '' -C stranger -f "$T/stranger"
 echo "tester namespaces=\"git\" $(cut -d' ' -f1,2 "$T/trusted.pub")" > "$HOME/.config/claude-skills/allowed_signers"
+set_policy() { printf 'update_policy=%s\n%s' "$1" "${2:-}" > "$HOME/.config/claude-skills/config"; }
+set_policy auto   # most sections below test the update mechanics; the policy section switches it
 gc() { git -c user.name=t -c user.email=t@example.com -c gpg.format=ssh "$@"; }
 commit_as() { local key=$1 dir=$2; shift 2
   if [ "$key" = none ]; then gc -C "$dir" -c commit.gpgsign=false commit -q "$@"
@@ -156,6 +158,61 @@ case "$(readlink "$HOME/.claude/skills/zeta")" in *"zeta-src@${ext_sha:0:12}"*) 
 check "short ref is refused" grep -q 'full 40-character commit hash' <<<"$out"
 check "external code is never executed" test ! -e "$HOME/pwned"
 
+# ---------- update policy ----------
+head_of() { git -C "$T/repo" rev-parse HEAD; }
+add_skill() { mkdir -p "$T/work/skills/own/$1"; printf -- '---\nname: %s\ndescription: t\n---\n' "$1" > "$T/work/skills/own/$1/SKILL.md"; push trusted "add $1"; }
+
+set_policy approve
+add_skill kappa; pend=$(git -C "$T/work" rev-parse HEAD); before=$(head_of)
+out=$("$SS" sync 2>&1)
+[ "$(head_of)" = "$before" ] && grep -q 'waiting for approval' <<<"$out" && ok "approve: a verified update is found but not applied" || bad "approve: staged only" "$out"
+check "approve: the new skill is not linked before approval" test ! -e "$HOME/.claude/skills/kappa"
+"$SS" status | grep -q "pending:     ${pend:0:12}" && ok "approve: status shows the pending update" || bad "approve: status pending" "$("$SS" status)"
+out=$("$SS" session-start 2>/dev/null)
+python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert sys.argv[2] in d["systemMessage"]; assert "Do not apply it yourself" in d["hookSpecificOutput"]["additionalContext"]' "$out" "${pend:0:12}" \
+  && ok "approve: session start tells the user and tells Claude not to apply it" || bad "approve: session-start notice" "$out"
+out=$("$SS" session-start 2>/dev/null); [ -z "$out" ] && ok "approve: the notice is shown once per update" || bad "notice once" "$out"
+out=$("$SS" review --offline 2>&1)
+grep -q 'every one signed by a trusted key (tester)' <<<"$out" && grep -q "apply:   skill-sync apply ${pend:0:12}" <<<"$out" && ok "review lists the signer and the apply command" || bad "review" "$out"
+out=$("$SS" review --offline --diff 2>&1); grep -q '^+name: kappa' <<<"$out" && ok "review --diff shows the full change" || bad "review --diff" "$out"
+"$SS" apply >/dev/null 2>&1; [ $? = 2 ] && ok "apply without a commit only prints usage" || bad "apply usage"
+out=$("$SS" apply "${pend:0:12}" </dev/null 2>&1); rc=$?
+[ $rc != 0 ] && [ "$(head_of)" = "$before" ] && grep -q 'needs your confirmation' <<<"$out" && ok "apply refuses without a terminal or --yes" || bad "apply needs confirmation" "$out"
+out=$("$SS" apply deadbeef1 --yes 2>&1); [ "$(head_of)" = "$before" ] && grep -q 'unknown commit' <<<"$out" && ok "apply refuses an unknown commit" || bad "apply unknown" "$out"
+out=$("$SS" apply "${pend:0:12}" --yes --dry-run 2>&1); [ "$(head_of)" = "$before" ] && grep -q 'would apply 1 verified' <<<"$out" && ok "apply --dry-run changes nothing" || bad "apply dry-run" "$out"
+out=$("$SS" apply "${pend:0:12}" --yes 2>&1)
+[ "$(head_of)" = "$pend" ] && [ -L "$HOME/.claude/skills/kappa" ] && ok "apply --yes fast-forwards to exactly the approved commit and links it" || bad "apply" "$out"
+"$SS" status | grep -q '^pending:' && bad "pending cleared after apply" || ok "pending is cleared after apply"
+
+set_policy manual
+add_skill lambda; o_before=$(git -C "$T/repo" rev-parse origin/main)
+"$SS" session-start >/dev/null 2>&1
+[ "$(git -C "$T/repo" rev-parse origin/main)" = "$o_before" ] && ok "manual: session start does not fetch" || bad "manual: no automatic fetch"
+"$SS" sync --automatic >/dev/null 2>&1
+[ "$(git -C "$T/repo" rev-parse origin/main)" = "$o_before" ] && ok "manual: the timer does not fetch" || bad "manual: timer fetch"
+out=$("$SS" sync 2>&1); lam=$(git -C "$T/work" rev-parse HEAD)
+[ "$(head_of)" != "$lam" ] && grep -q 'waiting for approval' <<<"$out" && ok "manual: sync by hand fetches and verifies but does not apply" || bad "manual sync" "$out"
+"$SS" apply "${lam:0:12}" --yes >/dev/null 2>&1; [ "$(head_of)" = "$lam" ] && ok "manual: apply applies" || bad "manual apply"
+
+set_policy yolo
+out=$("$SS" status 2>&1); grep -q "policy:      approve" <<<"$out" && grep -q "unknown update_policy 'yolo'" <<<"$out" && ok "an unknown policy falls back to approve and says so" || bad "unknown policy" "$out"
+CLAUDE_SKILLS_UPDATE_POLICY=auto "$SS" status 2>&1 | grep -q 'policy:      auto ' && ok "CLAUDE_SKILLS_UPDATE_POLICY overrides the file" || bad "env override"
+rm -f "$HOME/.config/claude-skills/config"; "$SS" status | grep -q 'policy:      approve ' && ok "no config: the default policy is approve" || bad "default approve"
+
+set_policy auto 'manage_hook=no
+'
+"$SS" sync >/dev/null 2>&1
+! grep -qF 'skill-sync session-start' "$HOME/.claude/settings.json" && grep -qF '"echo mine"' "$HOME/.claude/settings.json" && ok "manage_hook=no removes only our hook" || bad "manage_hook=no"
+set_policy auto
+"$SS" sync >/dev/null 2>&1; grep -qF 'skill-sync session-start' "$HOME/.claude/settings.json" && ok "manage_hook back on restores it" || bad "manage_hook on"
+
+set_policy approve
+echo evil > "$T/work/README.evil"; push stranger "untrusted change"; ev=$(git -C "$T/work" rev-parse HEAD); before=$(head_of)
+out=$("$SS" sync 2>&1)
+grep -q 'refused' <<<"$out" && ! "$SS" status | grep -q '^pending:' && ok "approve: an untrusted update is refused, never offered for approval" || bad "untrusted not staged" "$out"
+out=$("$SS" apply "${ev:0:12}" --yes 2>&1); [ "$(head_of)" = "$before" ] && grep -q 'signature check failed' <<<"$out" && ok "apply refuses an untrusted commit even with --yes" || bad "apply untrusted" "$out"
+set_policy auto
+
 # the timer path never reaches a real systemd: the sandbox's systemctl guard refuses and records it
 # expect_blocked <name> <allowed regex>: the calls the guards refused must all match, then are cleared
 # (anything else stays recorded and fails the suite at exit)
@@ -163,15 +220,23 @@ expect_blocked() {
   [ -s "$T/blocked" ] || { ok "$1"; return; }
   if grep -vqE "$2" "$T/blocked"; then bad "$1" "$(cat "$T/blocked")"; else ok "$1"; : > "$T/blocked"; fi
 }
+out=$("$SS" install 2>&1)
 if [ "$(uname -s)" = Linux ]; then
-  out=$("$SS" install 2>&1)
-  if grep -q '^systemctl --user' "$T/blocked" 2>/dev/null; then ok "timer install reaches only the guarded systemctl"; else bad "timer install guarded" "$out"; fi
-  expect_blocked "timer install makes no other outside calls" '^systemctl --user show-environment$'
+  grep -q 'no systemd user manager here; skipping the timer' <<<"$out" && ok "no user bus: the timer is skipped without calling systemctl" || bad "timer skipped" "$out"
 fi
+expect_blocked "timer install makes no outside calls" '^$'
+# with a (fake) user bus socket, systemctl is called, and only the guard answers
+python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "$XDG_RUNTIME_DIR/bus" 2>/dev/null
+if [ "$(uname -s)" = Linux ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
+  "$SS" install >/dev/null 2>&1
+  grep -q '^systemctl --user show-environment$' "$T/blocked" && ok "with a user bus, systemctl is reached only through the guard" || bad "guarded systemctl"
+  expect_blocked "and nothing else is attempted" '^systemctl --user show-environment$'
+fi
+rm -f "$XDG_RUNTIME_DIR/bus"
 
 # uninstall removes only what we added
 "$SS" uninstall >/dev/null 2>&1
-expect_blocked "uninstall only probes for systemd" '^systemctl --user show-environment$'
+expect_blocked "uninstall makes no outside calls" '^$'
 check "uninstall removes our hook" sh -c "! grep -qF 'skill-sync session-start' '$HOME/.claude/settings.json'"
 check "uninstall keeps the other hook" grep -qF '"echo mine"' "$HOME/.claude/settings.json"
 check "uninstall removes our skill links" test ! -e "$HOME/.claude/skills/alpha"

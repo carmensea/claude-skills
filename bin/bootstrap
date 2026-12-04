@@ -1,17 +1,24 @@
 #!/usr/bin/env bash
 # bootstrap: set up (or remove) the claude-skills infrastructure on this machine. macOS and Ubuntu.
 #
-# Usage: bootstrap [--auto-attach] [--no-timer] [--dry-run]
+# Usage: bootstrap [--update-policy auto|approve|manual] [--auto-attach] [--no-hook] [--no-timer]
+#                  [--no-tmux-conf] [--dry-run]
 #        bootstrap --uninstall [--dry-run]
 #
-#   --auto-attach   add the guarded tmux auto-attach block to ~/.bashrc (servers you SSH into, not your laptop)
-#   --no-timer      skip the systemd user timer (Linux); the SessionStart hook still syncs
-#   --uninstall     remove everything bootstrap added; the checkout, keys and transcripts are kept
+#   --update-policy P  how verified updates are applied on this machine (saved in ~/.config/claude-skills/config):
+#                        approve  found and verified automatically, applied only by `skill-sync apply` (default)
+#                        auto     applied automatically once verified (unattended servers)
+#                        manual   nothing fetched automatically; `skill-sync sync` then `skill-sync apply`
+#   --auto-attach      add the guarded tmux auto-attach block to ~/.bashrc (servers you SSH into, not your laptop)
+#   --no-hook          leave ~/.claude/settings.json alone (no SessionStart hook; saved as manage_hook=no)
+#   --no-timer         skip the systemd user timer (Linux)
+#   --no-tmux-conf     don't create ~/.tmux.conf
+#   --dry-run          change nothing; print every file, link, setting and unit it would create or change
+#   --uninstall        remove everything bootstrap added; the checkout, keys and transcripts are kept
 #
-# First time on a new machine (docs/BOOTSTRAP.md):
-#   1. git clone <your fork> ~/projects/claude-skills
-#   2. put the trusted public keys in ~/.config/claude-skills/allowed_signers (docs/SIGNING.md)
-#   3. ~/projects/claude-skills/bin/bootstrap [--auto-attach]
+# Before running anything from a fresh clone, verify it with git alone (docs/VERIFY.md).
+# Never touches: ~/.claude.json (MCP servers, projects), CLAUDE.md files, settings.local.json, agents,
+# commands, existing skills or commands with the same names, or any setting other than its own hook.
 # Re-running is safe: every step checks before it changes anything. Never uses sudo.
 set -u
 here=$(cd "$(dirname "$(python3 -I -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$0")")" && pwd)
@@ -22,16 +29,23 @@ SS="$REPO/bin/skill-sync"
 BEGIN="# >>> claude-skills auto-attach >>>"
 END="# <<< claude-skills auto-attach <<<"
 TMUX_LINE="source-file $REPO/shell/tmux.conf"
-AUTO=0 TIMER=1 DRY=0 UNINSTALL=0
-for a in "$@"; do
-  case "$a" in
+AUTO=0 TIMER=1 DRY=0 UNINSTALL=0 HOOK=1 TMUXCONF=1 POLICY=""
+while [ $# -gt 0 ]; do
+  case "$1" in
     --auto-attach) AUTO=1 ;; --no-timer) TIMER=0 ;; --dry-run) DRY=1 ;; --uninstall) UNINSTALL=1 ;;
-    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) echo "unknown option: $a" >&2; exit 2 ;;
+    --no-hook) HOOK=0 ;; --no-tmux-conf) TMUXCONF=0 ;;
+    --update-policy=*) POLICY=${1#*=} ;;
+    --update-policy) shift; POLICY=${1:-} ;;
+    -h|--help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
+  shift
 done
+case "$POLICY" in ""|auto|approve|manual) ;; *) echo "--update-policy must be auto, approve or manual" >&2; exit 2 ;; esac
 step() { printf '\n== %s\n' "$*"; }
-do_() { if [ "$DRY" = 1 ]; then echo "[dry-run] $*"; return 1; fi; return 0; }
+do_() { if [ "$DRY" = 1 ]; then echo "[dry-run] would $*"; return 1; fi; return 0; }
+show() { sed 's/^/             | /'; }   # indent planned file content in dry-run output
+[ "$DRY" = 1 ] && echo "DRY RUN: nothing will be created, changed or removed."
 backup() { [ -f "$1" ] && cp -p "$1" "$1.bak-claude-skills-$(date +%Y%m%dT%H%M%S)" && echo "backup: $1.bak-claude-skills-*"; }
 
 if [ "$UNINSTALL" = 1 ]; then
@@ -74,16 +88,19 @@ command -v claude >/dev/null && echo "ok   claude" || echo "note claude CLI not 
 step "trusted signers"
 if [ ! -s "$SIGNERS" ]; then
   echo "No $SIGNERS yet. Create it before anything is installed: see $REPO/docs/SIGNING.md"
-  exit 1
+  [ "$DRY" = 1 ] || exit 1
+  echo "[dry-run] a real run stops here until the file exists; the preview continues"
+else
+  echo "ok   $(grep -c . "$SIGNERS") trusted key(s) in $SIGNERS"
+  "$SS" verify || { echo "Refusing to install: this checkout contains commits not signed by a trusted key."; exit 1; }
 fi
-echo "ok   $(grep -c . "$SIGNERS") trusted key(s) in $SIGNERS"
-"$SS" verify || { echo "Refusing to install: this checkout contains commits not signed by a trusted key."; exit 1; }
 
 step "commit signing in this checkout"
 key=${CLAUDE_SKILLS_SIGNING_KEY:-$HOME/.ssh/claude-skills-signing}
 if [ -f "$key.pub" ]; then
   if [ "$(git -C "$REPO" config user.signingkey)" != "$key.pub" ] || [ "$(git -C "$REPO" config commit.gpgsign)" != true ]; then
-    do_ "configure signing with $key.pub" && {
+    [ "$DRY" = 1 ] && printf 'gpg.format=ssh\nuser.signingkey=%s\ncommit.gpgsign=true\ntag.gpgsign=true\ngpg.ssh.allowedSignersFile=%s\n' "$key.pub" "$SIGNERS" | show
+    do_ "set these keys in $REPO/.git/config (this checkout only)" && {
       git -C "$REPO" config gpg.format ssh
       git -C "$REPO" config user.signingkey "$key.pub"
       git -C "$REPO" config commit.gpgsign true
@@ -97,30 +114,66 @@ else
 fi
 
 step "machine config"
-if [ ! -f "$CONF/config" ]; then
-  do_ "write $CONF/config" && mkdir -p "$CONF" && cat > "$CONF/config" <<EOF && echo "wrote $CONF/config"
-# claude-skills machine settings (not synced). KEY=VALUE.
+# set_conf KEY VALUE: add or replace one KEY=VALUE line in $CONF/config, keeping everything else
+set_conf() {
+  local cur; cur=$(sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$CONF/config" 2>/dev/null | tail -n 1)
+  [ "$cur" = "$2" ] && { echo "ok   $1=$2"; return 0; }
+  if [ -n "$cur" ]; then
+    do_ "change $1=$cur to $1=$2 in $CONF/config" && python3 -I - "$CONF/config" "$1" "$2" <<'PY' && echo "set $1=$2 (was $cur)"
+import re, sys
+p, k, v = sys.argv[1:4]
+lines = open(p).read().split("\n")
+rx = re.compile(r"^\s*" + re.escape(k) + r"\s*=")
+idx = [i for i, l in enumerate(lines) if rx.match(l)][-1]
+lines[idx] = "%s=%s" % (k, v)
+open(p, "w").write("\n".join(lines))
+PY
+  else
+    do_ "add $1=$2 to $CONF/config" && printf '%s=%s\n' "$1" "$2" >> "$CONF/config" && echo "added $1=$2"
+  fi
+}
+config_template() {
+cat <<EOF
+# claude-skills machine settings (not synced). KEY=VALUE. See docs/BOOTSTRAP.md.
 machine_label=$(hostname -s 2>/dev/null | tr '[:upper:]' '[:lower:]')
 tmux_session=claude
 spawn_roots=~/projects:~/code:~/src:~/experiments
+# auto | approve | manual (docs/SKILL-SYNC.md)
+update_policy=${POLICY:-approve}
+manage_hook=$([ "$HOOK" = 1 ] && echo yes || echo no)
 EOF
-else echo "ok   $CONF/config exists (left as is)"; fi
-[ -f "$CONF/projects" ] || { do_ "write $CONF/projects" && printf '# Project aliases for spawn (not synced): NAME PATH\n' > "$CONF/projects"; }
+}
+if [ ! -f "$CONF/config" ]; then
+  cfg=$(config_template)
+  if [ "$DRY" = 1 ]; then echo "[dry-run] would create $CONF/config:"; printf '%s\n' "$cfg" | show
+  else mkdir -p "$CONF" && printf '%s\n' "$cfg" > "$CONF/config" && echo "wrote $CONF/config"; fi
+else
+  echo "ok   $CONF/config exists (only the keys below are checked)"
+  if [ -n "$POLICY" ]; then set_conf update_policy "$POLICY"
+  elif [ -z "$(sed -n 's/^[[:space:]]*update_policy[[:space:]]*=//p' "$CONF/config")" ]; then set_conf update_policy approve
+  else echo "ok   update_policy=$(sed -n 's/^[[:space:]]*update_policy[[:space:]]*=[[:space:]]*//p' "$CONF/config" | tail -n 1)"; fi
+  [ "$HOOK" = 1 ] || set_conf manage_hook no
+fi
+[ -f "$CONF/projects" ] || { do_ "create $CONF/projects (empty alias list for /spawn)" && printf '# Project aliases for spawn (not synced): NAME PATH\n' > "$CONF/projects"; }
 
 step "skills, commands, hook and timer"
-args=(); [ "$TIMER" = 0 ] && args+=(--no-timer); [ "$DRY" = 1 ] && args+=(--dry-run)
+args=(); [ "$TIMER" = 0 ] && args+=(--no-timer); [ "$HOOK" = 0 ] && args+=(--no-hook); [ "$DRY" = 1 ] && args+=(--dry-run)
 "$SS" install "${args[@]+"${args[@]}"}"
 
 step "tmux config"
-if [ ! -f "$HOME/.tmux.conf" ]; then
-  do_ "create ~/.tmux.conf" && printf '# claude-skills shared settings (keep this line; add machine-only settings below it)\n%s\n' "$TMUX_LINE" > "$HOME/.tmux.conf" && echo "created ~/.tmux.conf (applies to new tmux servers; reload a running one with: tmux source-file ~/.tmux.conf)"
+if [ "$TMUXCONF" = 0 ]; then echo "skipped (--no-tmux-conf)"
+elif [ ! -f "$HOME/.tmux.conf" ]; then
+  [ "$DRY" = 1 ] && printf '# claude-skills shared settings (keep this line; add machine-only settings below it)\n%s\n' "$TMUX_LINE" | show
+  do_ "create ~/.tmux.conf with the lines above" && printf '# claude-skills shared settings (keep this line; add machine-only settings below it)\n%s\n' "$TMUX_LINE" > "$HOME/.tmux.conf" && echo "created ~/.tmux.conf (applies to new tmux servers; reload a running one with: tmux source-file ~/.tmux.conf)"
 elif grep -qxF "$TMUX_LINE" "$HOME/.tmux.conf"; then echo "ok   ~/.tmux.conf sources the shared settings"
 else echo "note ~/.tmux.conf exists and is yours; to use the shared settings add this line to it:"; echo "     $TMUX_LINE"; fi
 
 if [ "$AUTO" = 1 ]; then
   step "tmux auto-attach in ~/.bashrc"
   if grep -qF "$BEGIN" "$HOME/.bashrc" 2>/dev/null; then echo "ok   already present"
-  else do_ "append the guarded block to ~/.bashrc" && backup "$HOME/.bashrc" && cat >> "$HOME/.bashrc" <<EOF && echo "added (bypass: touch ~/.no-auto-tmux)"
+  else
+    [ "$DRY" = 1 ] && printf '\n%s\n# Managed by %s/bin/bootstrap; remove with: bootstrap --uninstall\n[ -f "%s/shell/auto-attach.bash" ] && . "%s/shell/auto-attach.bash"\n%s\n' "$BEGIN" "$REPO" "$REPO" "$REPO" "$END" | show
+    do_ "append the block above to ~/.bashrc (existing lines untouched; backup first)" && backup "$HOME/.bashrc" && cat >> "$HOME/.bashrc" <<EOF && echo "added (bypass: touch ~/.no-auto-tmux)"
 
 $BEGIN
 # Managed by $REPO/bin/bootstrap; remove with: bootstrap --uninstall
@@ -130,7 +183,16 @@ EOF
   fi
 fi
 
+if [ "$DRY" = 1 ]; then
+  step "never touched"
+  echo "~/.claude.json (MCP servers, projects), .mcp.json files, CLAUDE.md files, ~/.claude/settings.local.json,"
+  echo "~/.claude/agents, commands, keybindings, any skill or command not created by claude-skills, and every"
+  echo "setting in ~/.claude/settings.json except the one hook shown above."
+  echo
+  echo "Dry run finished: nothing was changed. Run again without --dry-run to apply."
+  exit 0
+fi
 step "doctor"
 "$SS" doctor
 echo
-echo "Done. Docs: $REPO/README.md"
+echo "Done. Update policy: $(sed -n 's/^[[:space:]]*update_policy[[:space:]]*=[[:space:]]*//p' "$CONF/config" | tail -n 1). Docs: $REPO/README.md"

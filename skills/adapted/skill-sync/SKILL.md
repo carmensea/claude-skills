@@ -13,6 +13,7 @@ The claude-skills checkout (normally `~/projects/claude-skills`) is the source o
 | Sync now | `skill-sync` (preview: `skill-sync --dry-run`) |
 | Why isn't X here / is it working | `skill-sync status`, then `skill-sync doctor` |
 | Are pinned third-party sources outdated | `skill-sync upstream-check` (read-only) |
+| Is an update waiting / what's in it | `skill-sync review` (`--diff` for the full change) |
 
 Adding a skill:
 1. Create `skills/own/<name>/SKILL.md` (or `skills/adapted/<name>/` with an `UPSTREAM.md` naming source, commit, license and changes).
@@ -20,6 +21,8 @@ Adding a skill:
 3. Run `skill-sync`. Other machines pick it up at their next session start or timer run. New skills load in the next conversation.
 
 Rules:
+- **Never run `skill-sync apply`, and never pass `--yes`, unless the user explicitly asks in this conversation to apply that specific commit after seeing `skill-sync review`.** On machines with `update_policy=approve` or `manual`, applying is the user's decision. Tell them the command to run in their terminal: `skill-sync apply <commit>`.
+- Never change `update_policy` or `manage_hook` in `~/.config/claude-skills/config` on your own.
 - A warning like "already exists and is not managed" means a skill with that name was installed some other way. Don't delete it without asking.
 - "not signed by a trusted key" means an update was refused and the last good version is still in use. Report it to the user; never weaken verification to get past it.
 - Third-party skills are enabled only by a reviewed edit to `external/manifest.json` (a full commit hash), never by installing them directly.

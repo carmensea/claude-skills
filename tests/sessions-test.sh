@@ -4,6 +4,7 @@
 # `claude` it can run is the stub below.
 set -u
 . "$(dirname "$0")/lib/isolate.sh"
+command -v tmux >/dev/null || { echo "skip: tmux is not installed (macOS: brew install tmux)"; exit 0; }
 mkdir -p "$HOME/.claude/sessions" "$T/roots/apps/alpha" "$T/roots/apps/Beta" "$T/roots/apps/group/alpha2" "$T/roots/proj/beta" "$T/roots/apps/repo/.git" "$T/roots/apps/repo/repo"
 export CLAUDECODE=1 CLAUDE_CODE_SESSION_ID=parent CLAUDE_CODE_CHILD_SESSION=1 CLAUDE_PID=1
 CS="$SRC/bin/claude-sessions"

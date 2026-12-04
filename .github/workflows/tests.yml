@@ -1,0 +1,29 @@
+# Runs every test suite on Linux and on macOS with the system /bin/bash (3.2 on macOS).
+# The suites are sealed (tests/lib/isolate.sh): no network, no real tmux server, no systemd.
+name: tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09   # v5.1.0
+      - name: Install tmux
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then brew install tmux
+          else sudo apt-get update -qq && sudo apt-get install -y -qq tmux; fi
+      - name: Tool versions
+        run: |
+          /bin/bash --version | head -n 1; git --version; python3 --version; tmux -V; ssh -V 2>&1
+      - name: Tests (system /bin/bash)
+        run: /bin/bash tests/run.sh

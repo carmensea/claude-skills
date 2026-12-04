@@ -4,6 +4,8 @@
 |---|---|---|
 | Everything bootstrap did | `~/projects/claude-skills/bin/bootstrap --uninstall` | removes the bashrc block, our `~/.tmux.conf` line or file, our hook, skill and command links, and the timer. Backups are kept next to edited files. |
 | Only sync | `skill-sync uninstall` | hook, links and timer removed; settings keep everything else |
+| Automatic updates on this machine | set `update_policy=approve` (or `manual`) in `~/.config/claude-skills/config` | updates wait for `skill-sync apply` |
+| The hook in settings.json | set `manage_hook=no` in the same file, then `skill-sync` | our hook is removed; nothing else in settings.json changes |
 | Only the timer | `systemctl --user disable --now skill-sync.timer` | the hook still syncs at session start |
 | Only auto-attach | `touch ~/.no-auto-tmux` (temporary) or `bootstrap --uninstall` | |
 | A bad commit that was applied | revert it in a new signed commit and push | machines move forward to the revert |

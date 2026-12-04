@@ -37,7 +37,7 @@ rc=0
 for t in "$here"/*-test.sh; do
   echo "### $(basename "$t")"
   env -i PATH="$PATH" TERM="${TERM:-xterm-256color}" LANG="${LANG:-C.UTF-8}" USER="${USER:-}" LOGNAME="${LOGNAME:-}" \
-    TMPDIR="${TMPDIR:-/tmp}" bash "$t" || rc=1
+    TMPDIR="${TMPDIR:-/tmp}" "$BASH" "$t" || rc=1   # the bash running this script (CI: /bin/bash 3.2 on macOS)
 done
 after=$(snapshot)
 echo "### real machine state"

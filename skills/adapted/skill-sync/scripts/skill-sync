@@ -3,14 +3,22 @@
 #
 # Usage: skill-sync [COMMAND] [OPTIONS]
 #
-#   sync [--dry-run] [--offline] [--quiet]   pull verified commits, link skills (default)
+#   sync [--dry-run] [--offline] [--quiet]   fetch and verify updates, apply them if the policy is auto,
+#                                            link skills (default command)
+#   review [--diff] [--offline]              show a verified update that is waiting for approval
+#   apply <commit> [--yes] [--dry-run]       approve and apply a reviewed, verified update (asks to confirm)
 #   session-start                            SessionStart hook: quick quiet sync, tells Claude what changed
-#   status                                   last run, versions, links, pending updates
+#   status                                   policy, versions, pending update, last run, links
 #   doctor                                   check dependencies, signing, hook, timer, collisions
-#   install [--no-timer] [--dry-run]         merge the hook, link bin/, install the timer (Linux)
+#   install [--no-timer] [--no-hook] [--dry-run]  merge the hook, link bin/, install the timer (Linux)
 #   uninstall [--dry-run]                    remove only what install and sync added
 #   upstream-check                           compare pinned external sources with upstream (read-only)
 #   verify                                   check that every commit in the checkout is signed by a trusted key
+#
+# Update policy (update_policy= in ~/.config/claude-skills/config, or $CLAUDE_SKILLS_UPDATE_POLICY):
+#   auto     verified updates are applied automatically (hook, timer, sync)
+#   approve  updates are discovered and verified automatically, but applied only by `skill-sync apply` (default)
+#   manual   nothing is fetched automatically; `skill-sync sync` fetches and verifies, `apply` applies
 #
 # Safety rules (see docs/SKILL-SYNC.md):
 #   - Updates only fast-forward main, and only to commits whose every new commit is signed by a key in
@@ -40,13 +48,25 @@ STATE=$STATE_DIR/state.json
 LOCK=$STATE_DIR/lock
 
 DRY=0 QUIET=0 OFFLINE=0 NO_TIMER=0 FETCH_TIMEOUT=20 WAIT_LOCK=30
+AUTOMATIC=0 YES=0 SHOW_DIFF=0 NO_HOOK=0 APPLY_REF="" STAGE_ONLY=0
+
+# machine settings: KEY=VALUE lines in $CONF_DIR/config (never synced)
+conf_get() { [ -f "$CONF_DIR/config" ] || return 0; sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$CONF_DIR/config" | tail -n 1 | sed 's/[[:space:]]*$//'; }
+POLICY=${CLAUDE_SKILLS_UPDATE_POLICY:-$(conf_get update_policy)}
+POLICY_NOTE=""
+case "${POLICY:-}" in
+  auto|approve|manual) ;;
+  "") POLICY=approve ;;
+  *) POLICY_NOTE="unknown update_policy '$POLICY' in $CONF_DIR/config; using approve"; POLICY=approve ;;
+esac
+MANAGE_HOOK=$(conf_get manage_hook); case "${MANAGE_HOOK:-yes}" in no|false|0) MANAGE_HOOK=no ;; *) MANAGE_HOOK=yes ;; esac
 out=()      # lines to report
 warn=()     # problems the user should see
 changed=0
 
 say() { out+=("$*"); }
 problem() { warn+=("$*"); }
-act() { if [ "$DRY" = 1 ]; then say "[dry-run] $*"; return 1; fi; return 0; }
+act() { if [ "$DRY" = 1 ]; then say "[dry-run] would $*"; return 1; fi; return 0; }
 
 # Run a command with a time limit; macOS has no `timeout`, so fall back to python3.
 with_timeout() {
@@ -64,6 +84,7 @@ g() { git -C "$REPO" "$@"; }
 
 # ---------- lock: one sync at a time (mkdir is atomic on both macOS and Linux) ----------
 take_lock() {
+  [ "$DRY" = 1 ] && return 0   # a dry run writes nothing, not even a lock
   mkdir -p "$STATE_DIR"
   local i pid
   for i in $(seq 1 "$1"); do
@@ -119,6 +140,7 @@ update_checkout() {
   head=$(g rev-parse HEAD 2>/dev/null) || { problem "the checkout has no commits"; return 1; }
   state_set head="$head"
 
+  if [ "$AUTOMATIC" = 1 ] && [ "$POLICY" = manual ]; then OFFLINE=1; fi
   if [ "$OFFLINE" = 0 ] && g remote get-url origin >/dev/null 2>&1; then
     if ! GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=8}" \
         with_timeout "$FETCH_TIMEOUT" git -C "$REPO" fetch --quiet origin "$BRANCH" 2>/dev/null; then
@@ -127,7 +149,7 @@ update_checkout() {
   fi
   target=$(g rev-parse --verify --quiet "refs/remotes/origin/$BRANCH" || true)
   [ -n "$target" ] || return 0
-  [ "$target" = "$head" ] && { state_set last_good="$head"; return 0; }
+  [ "$target" = "$head" ] && { state_set last_good="$head" pending=""; return 0; }
 
   if [ "$branch" != "$BRANCH" ]; then problem "checkout is on '$branch', not $BRANCH; not updating"; return 0; fi
   if [ -n "$(g status --porcelain --untracked-files=no)" ]; then
@@ -144,16 +166,84 @@ update_checkout() {
   fi
   if ! verify_range "$head" "$target"; then
     problem "update to ${target:0:10} refused: signature check failed; staying on ${head:0:10} (last good)"
-    state_set last_refused="$target"
+    state_set last_refused="$target" pending=""
     return 0
   fi
   local n; n=$(g rev-list --count "$head..$target")
+  if [ "$POLICY" != auto ] || [ "$STAGE_ONLY" = 1 ]; then
+    say "$n verified update(s) waiting for approval (policy: $POLICY): current ${head:0:7}, update ${target:0:7}. Review: skill-sync review   Apply: skill-sync apply ${target:0:12}"
+    state_set pending="$target" pending_count="$n" pending_from="$head"
+    return 0
+  fi
   if act "fast-forward $n verified commit(s) to ${target:0:10}"; then
     g merge --ff-only --quiet "$target" || { problem "fast-forward failed"; return 0; }
     say "updated: $n verified commit(s), now at ${target:0:10}"
     changed=1
   fi
-  state_set last_good="$target" head="$target"
+  state_set last_good="$target" head="$target" pending=""
+}
+
+# ---------- approval: review and apply a verified update ----------
+signers_of() {   # signers_of <from> <to>: trusted principals that signed the range
+  g -c gpg.ssh.allowedSignersFile="$SIGNERS" log --format='%GS' "$1..$2" 2>/dev/null | sort -u | awk 'NF { a = a (a ? ", " : "") $0 } END { print a }'
+}
+
+cmd_review() {
+  [ "$OFFLINE" = 1 ] || { take_lock 30 || die "another sync is running"; STAGE_ONLY=1; update_checkout; rm -rf "$LOCK"; trap - EXIT; out=(); }
+  local head target n
+  head=$(g rev-parse HEAD) target=$(g rev-parse --verify --quiet "refs/remotes/origin/$BRANCH" || true)
+  echo "policy:  $POLICY"
+  echo "current: ${head:0:12}  $(g log -1 --format='%s (%cr)' "$head")"
+  if [ -z "$target" ] || [ "$target" = "$head" ] || ! g merge-base --is-ancestor "$head" "$target" 2>/dev/null; then
+    [ -n "$target" ] && [ "$target" != "$head" ] && echo "origin/$BRANCH (${target:0:12}) does not build on the current version; nothing to apply"
+    [ -z "$target" ] || [ "$target" = "$head" ] && echo "up to date: nothing waiting"
+    report; return 0
+  fi
+  n=$(g rev-list --count "$head..$target")
+  if ! verify_range "$head" "$target"; then
+    echo "update:  ${target:0:12}  REFUSED: not every commit is signed by a trusted key"; report; return 1
+  fi
+  echo "update:  ${target:0:12}  $n commit(s), every one signed by a trusted key ($(signers_of "$head" "$target"))"
+  echo; echo "commits:"
+  g -c gpg.ssh.allowedSignersFile="$SIGNERS" log --reverse --format='  %h %G? %GS  %an  %s' "$head..$target"
+  echo; echo "files:"; g diff --stat=100 "$head" "$target" | sed 's/^/ /'
+  local code; code=$(g diff --name-only "$head" "$target" | grep -E '^(bin/|shell/|systemd/|config/|tests/|skills/[^/]+/[^/]+/scripts/)' || true)
+  if [ -n "$code" ]; then echo; echo "code that runs on this machine changes (read it before applying):"; printf '  %s\n' $code; fi
+  if [ "$SHOW_DIFF" = 1 ]; then echo; g --no-pager diff "$head" "$target"; else echo; echo "full diff: skill-sync review --diff"; fi
+  echo; echo "apply:   skill-sync apply ${target:0:12}"
+}
+
+cmd_apply() {
+  [ -n "$APPLY_REF" ] || { echo "usage: skill-sync apply <commit>   (the commit shown by: skill-sync review)" >&2; exit 2; }
+  [ ${#APPLY_REF} -ge 7 ] || die "give at least 7 characters of the commit id"
+  take_lock 30 || die "another sync is running"
+  [ -s "$SIGNERS" ] || die "no trusted signers file at $SIGNERS"
+  local branch head c origin n
+  branch=$(g symbolic-ref --quiet --short HEAD 2>/dev/null || echo detached)
+  [ "$branch" = "$BRANCH" ] || die "checkout is on '$branch', not $BRANCH"
+  [ -z "$(g status --porcelain --untracked-files=no)" ] || die "uncommitted changes in $REPO; commit or stash them first"
+  c=$(g rev-parse --verify --quiet "$APPLY_REF^{commit}") || die "unknown commit '$APPLY_REF' (run: skill-sync review)"
+  head=$(g rev-parse HEAD)
+  [ "$c" != "$head" ] || { echo "already at ${c:0:12}"; return 0; }
+  origin=$(g rev-parse --verify --quiet "refs/remotes/origin/$BRANCH" || true)
+  [ -n "$origin" ] && g merge-base --is-ancestor "$c" "$origin" || die "${c:0:12} is not on origin/$BRANCH"
+  g merge-base --is-ancestor "$head" "$c" || die "${c:0:12} does not build on the current version ${head:0:12}"
+  verify_range "$head" "$c" || { report; die "signature check failed; nothing applied"; }
+  n=$(g rev-list --count "$head..$c")
+  if [ "$DRY" = 1 ]; then echo "[dry-run] would apply $n verified commit(s): ${head:0:12} -> ${c:0:12}"; return 0; fi
+  if [ "$YES" != 1 ]; then
+    if [ -t 0 ] && [ -t 1 ]; then
+      g -c gpg.ssh.allowedSignersFile="$SIGNERS" log --reverse --format='  %h %GS  %s' "$head..$c"
+      printf 'Apply these %s verified commit(s) to %s? [y/N] ' "$n" "$REPO"
+      local a; read -r a; case "$a" in y|Y|yes|YES) ;; *) echo "not applied"; return 1 ;; esac
+    else
+      die "applying needs your confirmation: run it in a terminal, or pass --yes"
+    fi
+  fi
+  g merge --ff-only --quiet "$c" || die "fast-forward failed"
+  say "applied: $n verified commit(s), now at ${c:0:12}"; changed=1
+  state_set last_good="$c" head="$c" pending=""   # anything newer is verified and staged by the next sync
+  link_skills; link_bin; settings_step; finish_state; report
 }
 
 # ---------- links ----------
@@ -170,7 +260,7 @@ ensure_link() {
     return 0
   fi
   if [ -e "$link" ]; then problem "$kind '$(basename "$link")' already exists and is not managed; left alone"; return 0; fi
-  act "link $kind $(basename "$link")" && mkdir -p "$(dirname "$link")" && ln -s "$src" "$link" && say "linked $kind $(basename "$link")" && changed=1
+  act "link $kind $(basename "$link") -> $src" && mkdir -p "$(dirname "$link")" && ln -s "$src" "$link" && say "linked $kind $(basename "$link")" && changed=1
 }
 
 # remove our links in <dir> whose target is gone or no longer wanted; wanted names on stdin-free list $2
@@ -249,10 +339,13 @@ for s in json.load(open(sys.argv[1])).get("skills", []):
 }
 
 # ---------- settings: merge only our hooks ----------
+settings_step() {   # install our hook, or (manage_hook=no / --no-hook) remove only what we added before
+  if [ "$MANAGE_HOOK" = no ] || [ "$NO_HOOK" = 1 ]; then merge_settings uninstall; else merge_settings install; fi
+}
 merge_settings() {   # merge_settings install|uninstall
   local managed="$REPO/config/settings.managed.json"
   [ -f "$managed" ] || return 0
-  mkdir -p "$STATE_DIR/backups"
+  [ "$DRY" = 1 ] || mkdir -p "$STATE_DIR/backups"
   local res
   res=$(python3 -I - "$1" "$managed" "$SETTINGS" "$REPO" "$STATE" "$STATE_DIR/backups" "$DRY" <<'PY'
 import json, os, shutil, sys, time
@@ -268,7 +361,7 @@ try: state = json.load(open(state_path))
 except Exception: state = {}
 previous = json.loads(state.get("managed_hook_commands") or "[]")
 if os.path.exists(settings_path) and os.path.getsize(settings_path):
-    try: settings = json.load(open(settings_path))
+    try: settings = json.load(open(settings_path, encoding="utf-8"))
     except Exception as e:
         print("ERROR settings.json is not valid JSON; not touching it (%s)" % e); sys.exit(0)
 else:
@@ -281,37 +374,50 @@ if mode == "install":
             for h in grp.get("hooks", []):
                 want[h["command"]] = (event, grp)
 msgs = []
+plan = []   # dry-run detail
 # remove commands we added before that are no longer wanted (or everything on uninstall)
 drop = [c for c in previous if c not in want]
 for event in list(hooks):
     new_groups = []
     for grp in hooks[event]:
         kept = [h for h in grp.get("hooks", []) if h.get("command") not in drop]
-        if len(kept) != len(grp.get("hooks", [])): msgs.append("removed our %s hook" % event)
+        if len(kept) != len(grp.get("hooks", [])):
+            msgs.append("removed our %s hook" % event)
+            plan += ["  remove from hooks.%s: %s" % (event, h.get("command")) for h in grp.get("hooks", []) if h.get("command") in drop]
         if kept: new_groups.append(dict(grp, hooks=kept))
     if new_groups: hooks[event] = new_groups
     else: del hooks[event]
 present = {h.get("command") for gs in hooks.values() for g in gs for h in g.get("hooks", [])}
+added = []
 for cmd, (event, grp) in want.items():
     if cmd in present: continue
-    hooks.setdefault(event, []).append(dict(grp, hooks=[h for h in grp["hooks"] if h["command"] == cmd]))
+    entry = dict(grp, hooks=[h for h in grp["hooks"] if h["command"] == cmd])
+    hooks.setdefault(event, []).append(entry)
+    added.append(cmd)
     msgs.append("added %s hook" % event)
+    plan.append("  append to hooks.%s: %s" % (event, json.dumps(entry, ensure_ascii=False)))
+# a command that was already there and that we never added belongs to the user: never claim it
+managed_now = sorted((set(previous) & set(want)) | set(added))
 if mode == "install": settings["hooks"] = hooks
 elif "hooks" in settings and not settings["hooks"]: del settings["hooks"]
 if not msgs:
     print("OK"); sys.exit(0)
 if dry:
-    for m in msgs: print("DRY " + m)
+    print("DRY would change %s (a backup is made first):" % settings_path)
+    for line in plan: print("DRY " + line)
+    print("DRY   every other setting stays exactly as it is")
     sys.exit(0)
+# write through a symlink (dotfiles managers) instead of replacing the link
+settings_path = os.path.realpath(settings_path)
 if os.path.exists(settings_path):
     b = os.path.join(backups, "settings.json." + time.strftime("%Y%m%dT%H%M%S"))
     shutil.copy2(settings_path, b); msgs.append("backup: " + b)
 os.makedirs(os.path.dirname(settings_path), exist_ok=True)
 tmp = settings_path + ".skill-sync.tmp"
-with open(tmp, "w") as f: json.dump(settings, f, indent=2); f.write("\n")
+with open(tmp, "w", encoding="utf-8") as f: json.dump(settings, f, indent=2, ensure_ascii=False); f.write("\n")
 if os.path.exists(settings_path): shutil.copymode(settings_path, tmp)
 os.replace(tmp, settings_path)
-state["managed_hook_commands"] = json.dumps(sorted(want))
+state["managed_hook_commands"] = json.dumps(managed_now)
 with open(state_path + ".tmp", "w") as f: json.dump(state, f, indent=2, sort_keys=True); f.write("\n")
 os.replace(state_path + ".tmp", state_path)
 for m in msgs: print("DONE " + m)
@@ -322,7 +428,7 @@ PY
     case "$line" in
       OK|"") ;;
       ERROR*) problem "${line#ERROR }" ;;
-      DRY*) say "[dry-run] ${line#DRY }" ;;
+      DRY*) say "[dry-run] ${line#DRY }" ;;   # already worded "would ..."
       DONE*) say "settings: ${line#DONE }"; changed=1 ;;
     esac
   done <<<"$res"
@@ -332,6 +438,7 @@ PY
 user_bus() {
   [ "$(uname -s)" = Linux ] && command -v systemctl >/dev/null || return 1
   [ -n "${XDG_RUNTIME_DIR:-}" ] || export XDG_RUNTIME_DIR=/run/user/$(id -u)
+  [ -S "$XDG_RUNTIME_DIR/bus" ] || return 1   # no user manager here: don't even ask systemctl
   systemctl --user show-environment >/dev/null 2>&1
 }
 
@@ -341,9 +448,13 @@ install_timer() {
   for u in skill-sync.service skill-sync.timer; do
     local want; want=$(sed "s#@SKILLS_REPO@#$REPO#g" "$REPO/systemd/$u")
     if [ -f "$UNIT_DIR/$u" ] && [ "$(cat "$UNIT_DIR/$u")" = "$want" ]; then continue; fi
-    act "write $UNIT_DIR/$u" && mkdir -p "$UNIT_DIR" && printf '%s\n' "$want" >"$UNIT_DIR/$u" && say "wrote $u" && changed=1
+    if [ "$DRY" = 1 ]; then
+      say "[dry-run] would write $UNIT_DIR/$u:"; while IFS= read -r l; do say "             | $l"; done <<<"$want"
+    else mkdir -p "$UNIT_DIR" && printf '%s\n' "$want" >"$UNIT_DIR/$u" && say "wrote $u" && changed=1; fi
   done
-  if [ "$DRY" = 0 ]; then
+  if [ "$DRY" = 1 ]; then
+    systemctl --user is-enabled --quiet skill-sync.timer 2>/dev/null || say "[dry-run] would enable and start skill-sync.timer"
+  else
     systemctl --user daemon-reload
     systemctl --user is-enabled --quiet skill-sync.timer 2>/dev/null || { systemctl --user enable --now skill-sync.timer >/dev/null 2>&1 && say "enabled skill-sync.timer"; }
   fi
@@ -378,18 +489,19 @@ finish_state() {
 
 cmd_sync() {
   take_lock $((WAIT_LOCK)) || { [ "$QUIET" = 1 ] || echo "another sync is running; skipped"; return 0; }
+  [ -z "$POLICY_NOTE" ] || problem "$POLICY_NOTE"
   update_checkout
   link_skills
   link_bin
-  merge_settings install
+  settings_step
   finish_state
   report
 }
 
 cmd_session_start() {
-  QUIET=1 FETCH_TIMEOUT=6 WAIT_LOCK=1
+  QUIET=1 FETCH_TIMEOUT=6 WAIT_LOCK=1 AUTOMATIC=1
   take_lock 1 || exit 0
-  update_checkout; link_skills; link_bin; merge_settings install; finish_state
+  update_checkout; link_skills; link_bin; settings_step; finish_state
   local ctx=""
   if [ "$changed" = 1 ]; then ctx+="claude-skills sync: $(printf '%s; ' "${out[@]+"${out[@]}"}") New or changed skills are available from the next conversation."$'\n'; fi
   # warnings are passed on only when they differ from the last session start, so a known issue does not nag
@@ -398,8 +510,18 @@ cmd_session_start() {
     ctx+="claude-skills sync warnings (mention them to the user briefly; details: skill-sync status): $wtext"$'\n'
   fi
   state_set last_session_warnings="$wtext"
+  # a verified update waiting for approval is announced once per new update
+  local pending msg=""; pending=$(state_get pending)
+  if [ -n "$pending" ] && [ "$pending" != "$(state_get pending_notified)" ]; then
+    msg="claude-skills: $(state_get pending_count) verified update(s) waiting for approval. Review: skill-sync review   Apply: skill-sync apply ${pending:0:12}"
+    ctx+="$msg (update policy: $POLICY). Tell the user briefly. Do not apply it yourself and never pass --yes: the user reviews and applies it in their own terminal."$'\n'
+    state_set pending_notified="$pending"
+  fi
   [ -n "$ctx" ] || exit 0
-  python3 -I -c 'import json,sys; print(json.dumps({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":sys.stdin.read()}}))' <<<"$ctx"
+  python3 -I -c 'import json,sys
+d = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": sys.stdin.read()}}
+if sys.argv[1]: d["systemMessage"] = sys.argv[1]
+print(json.dumps(d))' "$msg" <<<"$ctx"
   exit 0
 }
 
@@ -412,6 +534,10 @@ cmd_status() {
   if [ -n "$target" ]; then
     echo "origin/main: ${target:0:7} (as of last fetch; ahead of local by $(g rev-list --count "HEAD..$target" 2>/dev/null || echo ?))"
   else echo "origin/main: (not fetched or no remote)"; fi
+  echo "policy:      $POLICY (update_policy in $CONF_DIR/config)${POLICY_NOTE:+ — $POLICY_NOTE}"
+  local pend; pend=$(state_get pending)
+  [ -n "$pend" ] && echo "pending:     ${pend:0:12} ($(state_get pending_count) verified commit(s) waiting: skill-sync review, then skill-sync apply ${pend:0:12})"
+  echo "hook:        $([ "$MANAGE_HOOK" = yes ] && echo "managed in $SETTINGS" || echo "not managed (manage_hook=no)")"
   echo "last good:   $(state_get last_good | cut -c1-10)"
   local refused; refused=$(state_get last_refused); [ -n "$refused" ] && echo "last refused: ${refused:0:10} (signature check failed)"
   echo "last run:    $(state_get last_run) ($(state_get last_result))"
@@ -436,7 +562,9 @@ cmd_doctor() {
   check "signers file is not inside the repo" "case '$(python3 -I -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$SIGNERS")' in '$REPO'/*) false;; *) true;; esac"
   check "current commit is signed by a trusted key" "git -C '$REPO' -c gpg.format=ssh -c gpg.ssh.allowedSignersFile='$SIGNERS' verify-commit HEAD"
   note "commit signing configured in this checkout" "[ -n \"\$(git -C '$REPO' config user.signingkey)\" ] && [ \"\$(git -C '$REPO' config gpg.format)\" = ssh ]" "see docs/SIGNING.md"
-  check "SessionStart hook in $SETTINGS" "grep -qF '$REPO/bin/skill-sync' '$SETTINGS'" "run: skill-sync install"
+  if [ "$MANAGE_HOOK" = yes ]; then check "SessionStart hook in $SETTINGS" "grep -qF '$REPO/bin/skill-sync' '$SETTINGS'" "run: skill-sync install"
+  else echo "note  SessionStart hook not managed (manage_hook=no): updates are found by the timer or skill-sync sync"; fi
+  echo "ok    update policy: $POLICY${POLICY_NOTE:+ — $POLICY_NOTE}"
   check "$BIN_DIR is on PATH" "case ':$PATH:' in *':$BIN_DIR:'*) true;; *) false;; esac"
   note "tmux present (for spawn and sessions)" "command -v tmux"
   note "claude CLI present" "command -v claude"
@@ -446,14 +574,14 @@ cmd_doctor() {
   fi
   DRY=1 QUIET=1; link_skills; link_bin
   local l; for l in "${warn[@]+"${warn[@]}"}"; do echo "warn  $l"; done
-  for l in "${out[@]+"${out[@]}"}"; do echo "todo  ${l#\[dry-run\] }"; done
+  for l in "${out[@]+"${out[@]}"}"; do l=${l#\[dry-run\] }; echo "todo  ${l#would }"; done
   [ $ok = 1 ]
 }
 
 cmd_install() {
   take_lock 30 || die "another sync is running"
   [ -s "$SIGNERS" ] || problem "no trusted signers file yet ($SIGNERS); updates will wait until it exists (docs/SIGNING.md)"
-  merge_settings install
+  settings_step
   link_skills
   link_bin
   [ "$NO_TIMER" = 1 ] || install_timer
@@ -494,16 +622,21 @@ cmd_verify() {
   report; return 1
 }
 
-cmd=${1:-sync}; [ $# -gt 0 ] && shift
+cmd=sync
+case "${1:-}" in ""|-*) ;; *) cmd=$1; shift ;; esac
 for a in "$@"; do
   case "$a" in
     --dry-run) DRY=1 ;; --quiet) QUIET=1 ;; --offline) OFFLINE=1 ;; --no-timer) NO_TIMER=1 ;;
-    -h|--help) sed -n '2,21p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --yes) YES=1 ;; --diff) SHOW_DIFF=1 ;; --automatic) AUTOMATIC=1 ;; --no-hook) NO_HOOK=1 ;;
+    [0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) [ "$cmd" = apply ] && [ -z "$APPLY_REF" ] && APPLY_REF=$a || die "unexpected argument: $a" ;;
+    -h|--help) sed -n '2,30p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option: $a" ;;
   esac
 done
 case "$cmd" in
   sync) cmd_sync ;;
+  review) cmd_review ;;
+  apply) cmd_apply ;;
   session-start) cmd_session_start ;;
   status) cmd_status ;;
   doctor) cmd_doctor ;;
@@ -511,6 +644,6 @@ case "$cmd" in
   uninstall) cmd_uninstall ;;
   upstream-check) cmd_upstream_check ;;
   verify) cmd_verify ;;
-  -h|--help|help) sed -n '2,21p' "$self" | sed 's/^# \{0,1\}//' ;;
+  -h|--help|help) sed -n '2,30p' "$self" | sed 's/^# \{0,1\}//' ;;
   *) die "unknown command: $cmd (try --help)" ;;
 esac

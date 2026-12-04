@@ -380,7 +380,10 @@ def validate_dir(path):
         die("%s is not a folder" % path)
     if not os.access(path, os.R_OK | os.X_OK):
         die("%s is not readable by %s" % (path, os.environ.get("USER", "this user")))
-    if path in ("/", "/etc", "/usr", "/bin", "/sbin", "/var", "/boot", "/proc", "/sys", "/dev"):
+    system = ("/", "/etc", "/usr", "/bin", "/sbin", "/var", "/boot", "/proc", "/sys", "/dev", "/opt", "/tmp",
+              # macOS: /etc, /var and /tmp resolve into /private
+              "/private", "/private/etc", "/private/var", "/private/tmp", "/System", "/Library", "/Applications", "/Volumes")
+    if path in system:
         die("refusing to start a conversation in %s" % path)
     notes = []
     if not os.access(path, os.W_OK):

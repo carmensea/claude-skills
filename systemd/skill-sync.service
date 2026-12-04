@@ -5,7 +5,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=@SKILLS_REPO@/bin/skill-sync sync --quiet
+ExecStart=@SKILLS_REPO@/bin/skill-sync sync --quiet --automatic
 Nice=10
 TimeoutStartSec=180
 # Hardening that does not get in the way of writing ~/.claude and the checkout

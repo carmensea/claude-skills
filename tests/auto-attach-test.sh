@@ -6,6 +6,7 @@
 set -u
 . "$(dirname "$0")/lib/isolate.sh"
 # The shells under test get an even smaller PATH: only $T/stub, where the fake tmux lives.
+case "$(script --version 2>&1)" in *util-linux*) ;; *) script -q /dev/null true </dev/null >/dev/null 2>&1 || { echo "skip: script(1) unusable here"; exit 0; } ;; esac
 printf '#!/bin/sh\necho "$*" > "%s/called"\n' "$T" > "$T/stub/tmux"
 chmod +x "$T/stub/tmux"
 BASH_BIN=$(command -v bash)
@@ -19,7 +20,7 @@ run() {
   local name=$1 expect=$2 tty=$3 mode=$4; shift 4
   rm -f "$T/called"
   local rc="$T/rc"; printf '. %q\n' "$SRC/shell/auto-attach.bash" > "$rc"
-  local base=(env -i HOME="$HOME" PATH="$T/stub" TMUX_TMPDIR="$T/tmux" TERM=xterm-256color "$@")
+  local base=(env -i HOME="$HOME" PATH="$T/stub" TMUX_TMPDIR="$TMUX_DIR" TERM=xterm-256color ${1+"$@"})
   local cmd
   case $mode in
     i) cmd=("$BASH_BIN" --rcfile "$rc" -i) ;;
@@ -27,7 +28,7 @@ run() {
   esac
   if [ "$tty" = tty ]; then
     local q; q=$(printf '%q ' "${base[@]}" "${cmd[@]}")
-    echo exit | script -qec "$q" /dev/null >/dev/null 2>&1
+    echo exit | with_tty "$q" >/dev/null 2>&1
   else
     echo exit | "${base[@]}" "${cmd[@]}" >/dev/null 2>&1
   fi

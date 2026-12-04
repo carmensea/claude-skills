@@ -2,7 +2,7 @@
 
 A Git-backed home for your [Claude Code](https://claude.com/claude-code) skills, plus the small amount of infrastructure that makes them pleasant to use across several machines:
 
-- **Verified sync.** Every machine pulls the repo and links its skills into `~/.claude/skills/`. An update is applied only if every new commit is SSH-signed by a key *that machine* trusts. Anything else is refused and the last good version stays in place.
+- **Verified sync.** Every machine fetches the repo and links its skills into `~/.claude/skills/`. An update is accepted only if every new commit is SSH-signed by a key *that machine* trusts. Anything else is refused and the last good version stays in place. Each machine picks its own policy: apply verified updates automatically (servers), or verify automatically but apply only after you review and approve (laptops; the default).
 - **Persistent conversations.** On a server you SSH into, every Claude conversation runs in its own named window of one tmux session with Remote Control on. They survive dropped connections, show up in the Claude apps, and can be restored after a reboot.
 - **Parallel work.** Several conversations per project, and git worktrees when they edit the same repository.
 
@@ -39,12 +39,14 @@ Plain bash and Python 3, no dependencies beyond git, tmux and the Claude CLI. Ru
 1. **Get your own copy.** Fork this repo, or start a fresh history from it (see "Using this repo yourself" below). Sync only trusts commits signed by your own keys.
 2. **Clone it** to `~/projects/claude-skills`. Other paths work too, because everything is found relative to the checkout.
 3. **Create a signing key and trust list** for each machine ([docs/SIGNING.md](docs/SIGNING.md)).
-4. **Bootstrap** ([docs/BOOTSTRAP.md](docs/BOOTSTRAP.md)):
+4. **Verify the clone with git alone** before running any script from it ([docs/VERIFY.md](docs/VERIFY.md)).
+5. **Preview, then bootstrap** ([docs/BOOTSTRAP.md](docs/BOOTSTRAP.md)):
    ```
-   ~/projects/claude-skills/bin/bootstrap                 # laptop
-   ~/projects/claude-skills/bin/bootstrap --auto-attach   # server you SSH into
+   ~/projects/claude-skills/bin/bootstrap --dry-run       # shows everything it would do; changes nothing
+   ~/projects/claude-skills/bin/bootstrap                 # laptop: updates wait for your approval
+   ~/projects/claude-skills/bin/bootstrap --auto-attach --update-policy auto   # unattended server
    ```
-5. **Start conversations** with `/spawn <project>` and manage them with `claude-sessions` ([docs/SESSIONS.md](docs/SESSIONS.md)).
+6. **Start conversations** with `/spawn <project>` and manage them with `claude-sessions` ([docs/SESSIONS.md](docs/SESSIONS.md)).
 
 ## Using this repo yourself
 
@@ -68,9 +70,10 @@ Then personalize it: edit or remove skills, and set machine-specific options in 
                              │          ~/.config/claude-skills/allowed_signers
                              │          (not in the repo) ── fail ──▶ stay on last good
                              ▼ ok
-         fast-forward ▶ link skills/*  ▶ ~/.claude/skills/<name>
+   fast-forward (auto) ▶ link skills/*  ▶ ~/.claude/skills/<name>
                         link bin/*     ▶ ~/.local/bin/
                         merge hook     ▶ ~/.claude/settings.json (backup first)
+ policy auto: applied at once.  policy approve: waits for `skill-sync review` + `skill-sync apply <commit>`
  triggers: SessionStart hook (every machine), systemd timer every 15 min (Linux), by hand
 ```
 
@@ -79,8 +82,9 @@ Then personalize it: edit or remove skills, and set machine-specific options in 
 | Guide | Covers |
 |---|---|
 | [BOOTSTRAP](docs/BOOTSTRAP.md) | Setting up a new machine; machine-local config files |
+| [VERIFY](docs/VERIFY.md) | Checking a clone with git alone before running anything from it |
 | [SIGNING](docs/SIGNING.md) | Signing keys, trust lists, rotating and revoking keys |
-| [SKILL-SYNC](docs/SKILL-SYNC.md) | What sync does and never does, commands, troubleshooting |
+| [SKILL-SYNC](docs/SKILL-SYNC.md) | Update policies, review and approval, what sync never does, troubleshooting |
 | [SESSIONS](docs/SESSIONS.md) | tmux, attaching and detaching, resuming, recovering after a reboot, phones and tablets |
 | [WORKTREES](docs/WORKTREES.md) | Several agents working on one repository |
 | [EXTERNAL](docs/EXTERNAL.md) | Third-party skills, plugins and pins |
@@ -92,11 +96,11 @@ Then personalize it: edit or remove skills, and set machine-specific options in 
 
 1. Create `skills/own/<name>/SKILL.md` with `name` and `description` front matter. If it is derived from someone else's work, put it in `skills/adapted/<name>/` with an `UPSTREAM.md`, copy the license into `external/licenses/`, and add an entry to `external/manifest.json`.
 2. Run `tests/run.sh`, commit (signed automatically) and push to `main`.
-3. Every machine links it at its next session start, or within 15 minutes on Linux. It loads in the next conversation.
+3. Machines with `update_policy=auto` link it at their next session start, or within 15 minutes on Linux. Machines with `approve` show it as waiting until you run `skill-sync apply`. It loads in the next conversation.
 
 ## Requirements
 
-git 2.34+ (SSH signatures), Python 3.8+, OpenSSH `ssh-keygen`, tmux 3.0+ for the session tools, and the Claude Code CLI. On Linux, systemd user services are needed for the timer, which is optional.
+git 2.34+ (SSH signatures), Python 3.8+, OpenSSH `ssh-keygen`, tmux 3.0+ for the session tools, and the Claude Code CLI. On Linux, systemd user services are needed for the timer, which is optional. Scripts and tests support macOS's bash 3.2 and BSD tools; CI runs the tests on Ubuntu and macOS.
 
 ## Credits and license
 

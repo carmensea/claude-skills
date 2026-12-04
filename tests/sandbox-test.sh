@@ -18,6 +18,7 @@ is "CLAUDE_BIN is stripped" "${CLAUDE_BIN-unset}" unset
 is "SSH agent is stripped" "${SSH_AUTH_SOCK-unset}" unset
 is "GIT_DIR is stripped" "${GIT_DIR-unset}" unset
 is "XDG_RUNTIME_DIR points into the sandbox" "$XDG_RUNTIME_DIR" "$T/run"
+[ ! -e "$XDG_RUNTIME_DIR/bus" ] && ok "no systemd user bus inside the sandbox" || bad "user bus present"
 case $HOME in "$T"/*) ok "HOME is inside the sandbox" ;; *) bad "HOME inside sandbox" "$HOME" ;; esac
 [ "$HOME" != "$real_home" ] && ok "HOME is not the real home" || bad "HOME is not the real home"
 
@@ -33,7 +34,7 @@ tmux -L default list-sessions >/dev/null 2>&1; is "tmux -L (another server) is b
 if [ -x "$T/guard/tmux" ]; then
   TMUX_TMPDIR=/tmp tmux new-session -d -s probe "sleep 30"
   sock=$(tmux display-message -p -t probe '#{socket_path}' 2>/dev/null)
-  case $sock in "$T/tmux"/*) ok "tmux server lives in the sandbox even if TMUX_TMPDIR is overridden" ;; *) bad "tmux socket" "$sock" ;; esac
+  case $sock in "$TMUX_DIR"/*) ok "tmux server lives in the sandbox even if TMUX_TMPDIR is overridden" ;; *) bad "tmux socket" "$sock" ;; esac
   tmux kill-server
 fi
 
