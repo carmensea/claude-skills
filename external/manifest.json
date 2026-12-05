@@ -41,24 +41,40 @@
       "notes": "Registered by Claude Code itself. Nothing is installed from it by this repo."
     },
     {
-      "name": "every-marketplace",
+      "name": "compound-engineering-plugin",
       "source": "EveryInc/compound-engineering-plugin",
-      "enabled": false,
-      "notes": "Only needed for compound-engineering, which is deferred."
+      "enabled": true,
+      "notes": "Added per machine from a local checkout at the pinned plugin commit, so the install cannot drift."
     }
   ],
   "plugins": [
     {
-      "id": "compound-engineering@every-marketplace",
+      "id": "compound-engineering@compound-engineering-plugin",
       "version": "3.40.0",
       "commit": "2346bcd68bb2958fc6404e894ecf1f98ceb44e45",
       "license": "MIT",
       "license_file": "external/licenses/compound-engineering.LICENSE",
-      "enabled": false,
-      "reviewed": "2026-12-03",
-      "depends": ["node (light-webserver.js)", "python3", "other model CLIs only for cross-model review"],
-      "reason": "Deferred. research-spike and build-order work without it. If enabled later: install only after re-reviewing this commit, use ce-brainstorm, ce-plan and ce-doc-review, and set cross_model_review_mode: off so documents never go to another provider. claude plugin install cannot pin a commit, so check the installed version against this entry."
+      "enabled": true,
+      "reviewed": "2026-12-04",
+      "depends": [
+        "node (light-webserver.js)",
+        "python3",
+        "other model CLIs only for cross-model review"
+      ],
+      "reason": "Enabled at the owner's request. Install by hand from a local checkout of this commit. Set CROSS_MODEL_PEERS=none in the Claude settings env so content is not sent to another model provider. Review was a layout and pattern scan, not a line-by-line audit of the scripts."
     }
   ],
-  "skills": []
+  "skills": [
+    {
+      "name": "i-have-adhd",
+      "repo": "https://github.com/ayghri/i-have-adhd.git",
+      "ref": "f53642f735fc59f0b869111816cdb9b2ee958820",
+      "subpath": "skills",
+      "license": "MIT",
+      "license_file": "external/licenses/i-have-adhd.LICENSE",
+      "description": "ADHD-friendly output style, invoked with /i-have-adhd. Only the skill is linked; the repo's hooks and plugins are not used.",
+      "reviewed": "2026-12-04",
+      "enabled": true
+    }
+  ]
 }

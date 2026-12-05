@@ -28,6 +28,8 @@ git init -q --bare -b main "$T/origin.git"
 git clone -q "$T/origin.git" "$T/work" 2>/dev/null
 git -C "$SRC" ls-files -z --cached --others --exclude-standard | (cd "$SRC" && xargs -0 tar -cf - ) | (cd "$T/work" && tar -xf - )
 ( cd "$T/work" && rm -rf .git && git init -q -b main && git remote add origin "$T/origin.git" )
+# the real manifest's pins are not fixtures: fetching them would need the network
+python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["skills"]=[]; json.dump(d,open(p,"w"),indent=2)' "$T/work/external/manifest.json"
 mkdir -p "$T/work/skills/own/alpha"; printf -- '---\nname: alpha\ndescription: test\n---\n' > "$T/work/skills/own/alpha/SKILL.md"
 gc -C "$T/work" add -A; commit_as trusted "$T/work" -m initial; gc -C "$T/work" push -q origin main
 git clone -q "$T/origin.git" "$T/repo"
