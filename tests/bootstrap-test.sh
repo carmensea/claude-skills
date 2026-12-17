@@ -120,7 +120,7 @@ done
 out=$("$R/bin/bootstrap" --auto-attach --no-timer 2>&1) && ok "bootstrap succeeds" || bad "bootstrap" "$out"
 s2=$(snap .local/state)
 changed=$(diff <(echo "$s0" | grep -v '^.local/state') <(echo "$s2") | grep '^[<>]' | cut -c3- | cut -f1 | sort -u)
-unexpected=$(grep -vE '^(\.claude/settings\.json|\.claude/skills/(build-order|move-chat|research-spike|sessions|skill-sync|status-report)|\.local/bin/(claude-sessions|bootstrap)|\.config/claude-skills/(config|projects)|\.bashrc|\.bashrc\.bak-claude-skills-[0-9T]+|projects/claude-skills/\.git(/.*)?)$' <<<"$changed")
+unexpected=$(grep -vE '^(\.claude/settings\.json|\.claude/skills/(build-order|move-chat|reboosta|research-spike|sessions|skill-sync|status-report)|\.local/bin/(claude-sessions|reboosta|bootstrap)|\.config/claude-skills/(config|projects)|\.bashrc|\.bashrc\.bak-claude-skills-[0-9T]+|projects/claude-skills/\.git(/.*)?)$' <<<"$changed")
 [ -z "$unexpected" ] && ok "only the listed paths changed" || bad "unexpected changes" "$unexpected"
 for f in .claude.json .claude/settings.local.json .claude/CLAUDE.md .claude/agents/reviewer.md .claude/commands/ship.md \
          .claude/keybindings.json .claude/skills/spawn/SKILL.md .claude/skills/mine/SKILL.md .claude/skills/synced/acct/SKILL.md \

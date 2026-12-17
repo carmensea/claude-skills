@@ -14,7 +14,7 @@ Plain bash and Python 3, no dependencies beyond git, tmux and the Claude CLI. Ru
 |---|---|
 | `skills/own/` | Skills written for this repo. |
 | `skills/adapted/` | Skills derived from others' work. Each has an `UPSTREAM.md` with source, commit, license and changes. |
-| `bin/` | `skill-sync`, `claude-sessions`, `bootstrap`; linked into `~/.local/bin`. |
+| `bin/` | `skill-sync`, `claude-sessions`, `reboosta`, `bootstrap`; linked into `~/.local/bin`. |
 | `config/settings.managed.json` | The only Claude settings sync manages: one SessionStart hook. |
 | `shell/` | Shared tmux settings and an opt-in, guarded SSH auto-attach. |
 | `systemd/` | The Linux sync timer. |
@@ -28,6 +28,7 @@ Plain bash and Python 3, no dependencies beyond git, tmux and the Claude CLI. Ru
 |---|---|
 | `/spawn <project>` | Start another conversation in its own tmux window, Remote Control on. `-w <name>` for a git worktree. Not the built-in `/new`, which clears the current conversation. |
 | `sessions` | List, attach, resume, fork, close and restore conversations (`claude-sessions`). |
+| `reboosta` | Boot and crash recovery for registered per-project Remote Control sessions. |
 | `/move-chat` | Move the current conversation into the shared tmux session. |
 | `skill-sync` | Sync status, troubleshooting, publishing a new skill. |
 | `/status-report` | A running status page with numbered questions for the user. |
@@ -149,6 +150,7 @@ Then personalize it: edit or remove skills, and set machine-specific options in 
 | [SIGNING](docs/SIGNING.md) | Signing keys, trust lists, rotating and revoking keys |
 | [SKILL-SYNC](docs/SKILL-SYNC.md) | Update policies, review and approval, what sync never does, troubleshooting |
 | [SESSIONS](docs/SESSIONS.md) | tmux, attaching and detaching, resuming, recovering after a reboot, phones and tablets |
+| [REBOOSTA](docs/REBOOSTA.md) | Remote Control recovery after reboots and crashes: setup and diagnostics |
 | [WORKTREES](docs/WORKTREES.md) | Several agents working on one repository |
 | [EXTERNAL](docs/EXTERNAL.md) | Third-party skills, plugins and pins |
 | [DASHBOARD-FEED](docs/DASHBOARD-FEED.md) | A sanitized JSON feed of conversations for a dashboard |

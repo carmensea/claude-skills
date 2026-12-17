@@ -1,0 +1,278 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    cat <<'HELP'
+Usage: reboosta status | doctor | reboot
+       reboosta add NAME [SESSION_ID|--from-running] [--force-gascity]
+       reboosta remove|pause|resume NAME
+       reboosta restore|install [--dry-run]
+       reboosta logs [N]
+HELP
+}
+
+die() { echo "reboosta: $*" >&2; exit 1; }
+
+# Recovery runs on systemd user units and flock: Linux servers only.
+[[ $(uname -s) = Linux ]] || die "needs Linux with systemd user services; on macOS there is nothing to recover"
+
+# skill-sync links commands into ~/.local/bin.
+script=${BASH_SOURCE[0]}
+while [[ -L $script ]]; do
+    parent=$(cd "$(dirname "$script")" && pwd -P)
+    script=$(readlink "$script")
+    [[ $script = /* ]] || script=$parent/$script
+done
+assets=$(cd "$(dirname "$script")/../skills/own/reboosta" && pwd -P)
+restore_script="$assets/scripts/restore-claude-sessions"
+# shellcheck source=skills/own/reboosta/scripts/restore-claude-sessions
+source "$restore_script"
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR-/run/user/$(id -u)}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS-unix:path=$XDG_RUNTIME_DIR/bus}"
+account=${USER:-$(id -un)}
+unit_dir="$HOME/.config/systemd/user"
+installed_script="$HOME/bin/restore-claude-sessions"
+boot=claude-sessions.service
+watch=claude-watchdog.service
+timer=claude-watchdog.timer
+
+valid_name() { [[ $1 =~ $NAME_RE && $1 != . && $1 != .. ]]; }
+unit() { systemctl --user "$@"; }
+linger() { loginctl show-user "$account" -p Linger 2>/dev/null | grep -qx 'Linger=yes'; }
+linger_command() { printf 'sudo loginctl enable-linger %q\n' "$account"; }
+
+has_transcript() {
+    local file
+    for file in "$HOME"/.claude/projects/*/"$1.jsonl"; do
+        [[ ! -f $file ]] || return 0
+    done
+    return 1
+}
+
+status() {
+    local line name directory session_id label enabled active
+    printf '%-40s %-10s %-40s %s\n' NAME STATE FOLDER ID
+    if [[ -r $CONFIG && -f $CONFIG ]]; then
+        while IFS= read -r line || [[ -n $line ]]; do
+            if parse_row "$line"; then
+                printf '%-40s %-10s %-40s %s\n' "$name" "$(session_state "$name")" "$directory" "${session_id:0:8}"
+            fi
+        done < "$CONFIG"
+    fi
+    for label in "$timer" "$boot"; do
+        enabled=$(unit is-enabled "$label" 2>/dev/null) || enabled=${enabled:-unavailable}
+        active=$(unit is-active "$label" 2>/dev/null) || active=${active:-unavailable}
+        printf '%s  %s  %s\n' "$label" "$enabled" "$active"
+    done
+}
+
+lock_registry() {
+    mkdir -p "$BASE/paused"
+    exec 9>>"$BASE/reboosta.lock"
+    flock 9
+}
+
+save_registry() (
+    local tmp
+    tmp=$(mktemp "$CONFIG.tmp.XXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    printf '%s' "$1" > "$tmp"
+    if [[ -f $CONFIG ]]; then
+        cp "$CONFIG" "$tmp.bak" || { rm -f "$tmp.bak"; exit 1; }
+        mv -f "$tmp.bak" "$CONFIG.bak"
+    fi
+    mv -f "$tmp" "$CONFIG"
+)
+
+edit_registry() {
+    local action=$1 target=$2 id=${3:-} folder=${4:-}
+    local line name directory session_id content= found=no
+    local target_key id_key
+    target_key=$(tmux_name "$target")
+    id_key=$(tr '[:upper:]' '[:lower:]' <<<"$id")
+    lock_registry
+    if [[ -f $CONFIG ]]; then
+        while IFS= read -r line || [[ -n $line ]]; do
+            if parse_row "$line"; then
+                if [[ $action = add ]]; then
+                    [[ $(tmux_name "$name") != "$target_key" ]] || die "duplicate name or tmux session: $name"
+                    [[ $(tr '[:upper:]' '[:lower:]' <<<"$session_id") != "$id_key" ]] || die "duplicate session ID: $id"
+                elif [[ $name = "$target" ]]; then
+                    found=yes
+                    [[ $action != remove ]] || continue
+                fi
+            fi
+            content+="$line"$'\n'
+        done < "$CONFIG"
+    fi
+    [[ $action = add || $found = yes ]] || die "not registered: $target"
+    case $action in
+        add) save_registry "$content$target|$folder|$id"$'\n' ;;
+        remove) save_registry "$content"; rm -f "$BASE/paused/$target" ;;
+        pause) touch "$BASE/paused/$target" ;;
+        resume) rm -f "$BASE/paused/$target" ;;
+    esac
+}
+
+add() {
+    [[ $# -ge 1 && $# -le 3 ]] || die "usage: reboosta add NAME [SESSION_ID|--from-running] [--force-gascity]"
+    local target=$1 id= folder label= force=no physical
+    local gas_re='pool worker|gas city|mayor|(^|[^[:alnum:]_])dog-[0-9]'
+    shift
+    valid_name "$target" || die "invalid name: $target"
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --force-gascity) [[ $force = no ]] || die "duplicate option: $1"; force=yes ;;
+            *) [[ -z $id && -n $1 ]] || die "unexpected argument: $1"; id=$1 ;;
+        esac
+        shift
+    done
+    if [[ -z $id || $id = --from-running ]]; then
+        {
+            IFS= read -r -d '' id && IFS= read -r -d '' folder && IFS= read -r -d '' label
+        } < <(python3 "$assets/scripts/discover.py" "$target") || exit 1
+    else
+        folder=$PWD
+    fi
+    [[ $id =~ $UUID_RE ]] || die "invalid session ID: $id"
+    [[ $folder = /* && $folder != *'|'* && $folder != *$'\n'* && -d $folder ]] || die "invalid project directory: $folder"
+    physical=$(cd -- "$folder" && pwd -P)
+    if [[ $folder/ = "$HOME/cities/"* || $folder/ = */.gc/* ||
+          $physical/ = "$(cd "$HOME" && pwd -P)/cities/"* || $physical/ = */.gc/* ]] ||
+        (shopt -s nocasematch; [[ $target =~ $gas_re || $label =~ $gas_re ]]); then
+        [[ $force = yes ]] || die "Gas City worker refused: $target"
+        echo "Warning: forcing Gas City registration for $target" >&2
+    fi
+    has_transcript "$id" || echo "Warning: no transcript for $id" >&2
+    edit_registry add "$target" "$id" "$folder"
+    echo "Registered: $target"
+}
+
+doctor() {
+    local failed=0 line name directory session_id file label pane target registered= id_key seen_ids= seen_names=
+    local listing
+    if linger; then echo "OK   linger enabled"; else echo "WARN linger disabled or unavailable"; linger_command; fi
+    if unit show-environment >/dev/null 2>&1; then echo "OK   user bus reachable"; else echo "FAIL user bus unavailable"; failed=1; fi
+    for label in "$boot" "$watch" "$timer"; do
+        if cmp -s "$unit_dir/$label" "$assets/templates/$label"; then
+            echo "OK   $label matches template"
+        else
+            echo "FAIL $label missing or differs from template"; failed=1
+        fi
+    done
+    for label in "$boot" "$timer"; do
+        if unit is-enabled --quiet "$label"; then echo "OK   $label enabled"; else echo "FAIL $label disabled"; failed=1; fi
+    done
+    if unit is-active --quiet "$timer"; then echo "OK   $timer active"; else echo "FAIL $timer inactive"; failed=1; fi
+    for file in "$installed_script" "$CLAUDE"; do
+        if [[ -f $file && -x $file ]] && { [[ $file = "$CLAUDE" ]] || cmp -s "$file" "$restore_script"; }; then
+            echo "OK   $file"
+        else
+            echo "FAIL $file missing, non-executable, or differs from shipped copy"; failed=1
+        fi
+    done
+    if [[ -r $CONFIG ]]; then
+        local row=0 registry_ok=yes
+        while IFS= read -r line || [[ -n $line ]]; do
+            row=$((row + 1))
+            [[ -z $line || $line == \#* ]] && continue
+            if ! parse_row "$line"; then
+                echo "FAIL invalid registry row $row"; failed=1; registry_ok=no
+                continue
+            fi
+            target=$(tmux_name "$name")
+            id_key=$(tr '[:upper:]' '[:lower:]' <<<"$session_id")
+            if [[ $seen_names = *"|$target|"* || $seen_ids = *"|$id_key|"* ]]; then
+                echo "FAIL duplicate name, tmux session, or ID: $name"; failed=1; registry_ok=no
+            fi
+            seen_names+="|$target|"
+            seen_ids+="|$id_key|"
+            if [[ -d $directory ]]; then echo "OK   $name directory"; else echo "FAIL $name missing directory: $directory"; failed=1; fi
+            if has_transcript "$session_id"; then echo "OK   $name transcript"; else echo "WARN $name missing transcript"; fi
+        done < "$CONFIG"
+        [[ $registry_ok = no ]] || echo "OK   registry parses and has no duplicates"
+    else
+        echo "FAIL registry missing or unreadable: $CONFIG"; failed=1
+    fi
+    listing=$(tmux list-panes -a -F '#{session_name}|#{pane_current_command}' 2>/dev/null) || listing=
+    while IFS='|' read -r target pane; do
+        [[ $pane = claude && $seen_names != *"|$target|"* && $registered != *"|$target|"* ]] || continue
+        registered+="|$target|"
+        printf 'WARN %s runs Claude and is unregistered; consider reboosta add %q\n' "$target" "$target"
+    done <<< "$listing"
+    if [[ -z $registered ]]; then echo "OK   no unregistered Claude tmux sessions"; fi
+    return "$failed"
+}
+
+install_file() {
+    local src=$1 dest=$2 mode=$3 stamp=$4 tmp suffix= backup
+    if cmp -s "$src" "$dest" && [[ $mode != 755 || -x $dest ]]; then return; fi
+    if [[ -e $dest || -L $dest ]]; then
+        backup="$dest.bak-$stamp"
+        while [[ -e $backup$suffix || -L $backup$suffix ]]; do suffix+="-1"; done
+        cp -p "$dest" "$backup$suffix"
+        echo "Backed up: $backup$suffix"
+    fi
+    tmp=$(mktemp "$dest.tmp.XXXXXX")
+    if ! { cp "$src" "$tmp" && chmod "$mode" "$tmp" && mv -f "$tmp" "$dest"; }; then
+        rm -f "$tmp"
+        die "could not install $dest"
+    fi
+    echo "Installed: $dest"
+}
+
+install_reboosta() {
+    local label stamp
+    if [[ ${1:-} = --dry-run ]]; then
+        printf 'Would install/update (back up changed files): %s\n' "$installed_script" "$unit_dir/"{"$boot","$watch","$timer"}
+        printf 'Would create if missing: %s\n' "$CONFIG" "$BASE/paused"
+        printf 'Would run: systemctl --user %s\n' "daemon-reload" "enable $boot" "enable --now $timer"
+    else
+        lock_registry
+        mkdir -p "$HOME/bin" "$unit_dir"
+        stamp=$(date +%Y%m%d-%H%M%S)
+        install_file "$restore_script" "$installed_script" 755 "$stamp"
+        for label in "$boot" "$watch" "$timer"; do
+            install_file "$assets/templates/$label" "$unit_dir/$label" 644 "$stamp"
+        done
+        [[ -e $CONFIG ]] || printf '# name|directory|session_id\n' > "$CONFIG"
+        exec 9>&-
+        unit daemon-reload
+        unit enable "$boot"
+        unit enable --now "$timer"
+    fi
+    if ! linger; then
+        echo "Linger is disabled or unavailable. Ask an admin to run:"
+        linger_command
+    fi
+}
+
+command=${1:-status}
+if [[ $# -gt 0 ]]; then shift; fi
+case $command in
+    status|doctor|reboot)
+        [[ $# = 0 ]] || die "unexpected arguments for $command"
+        case $command in
+            status) status ;;
+            doctor) doctor ;;
+            reboot)
+                status
+                echo "Check for busy agents and wait for their work to finish."
+                echo "Confirm the recovery timer is enabled and active."
+                echo "When ready, ask the admin to run: sudo reboot"
+                ;;
+        esac ;;
+    add) add "$@" ;;
+    remove|pause|resume)
+        [[ $# = 1 ]] && valid_name "$1" || die "usage: reboosta $command NAME (valid registration name required)"
+        edit_registry "$command" "$1" ;;
+    restore|install)
+        [[ $# = 0 || ( $# = 1 && $1 = --dry-run ) ]] || die "usage: reboosta $command [--dry-run]"
+        if [[ $command = restore ]]; then restore_sessions "$@"; else install_reboosta "$@"; fi ;;
+    logs)
+        [[ $# -le 1 && ${1:-30} =~ ^[1-9][0-9]*$ ]] || die "usage: reboosta logs [N]"
+        journalctl --user -u "$boot" -u "$watch" -n "${1:-30}" --no-pager ;;
+    -h|--help|help) usage ;;
+    *) usage >&2; die "unknown command: $command" ;;
+esac

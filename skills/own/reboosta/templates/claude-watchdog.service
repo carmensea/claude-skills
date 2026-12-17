@@ -1,0 +1,6 @@
+[Unit]
+Description=Recover missing Claude sessions
+
+[Service]
+Type=oneshot
+ExecStart=%h/bin/restore-claude-sessions

@@ -46,7 +46,7 @@ case $TERM in dumb|unknown) export TERM=xterm-256color ;; esac
 ln -sf "$BASH" "$T/sysbin/bash"
 for __b in sh env git python3 ssh-keygen script mkdir rm rmdir cat sed grep egrep date find dirname basename \
            readlink realpath ln sort seq tail head cut mktemp cp mv chmod touch sleep uname id awk printf ls tr \
-           wc diff file test true false xargs ps pgrep kill hostname stat tee uniq comm od shasum sha256sum less tar cmp paste; do
+           wc diff file flock test true false xargs ps pgrep kill hostname stat tee uniq comm od shasum sha256sum less tar cmp paste; do
   __p=$(PATH=$__real_path command -v "$__b" 2>/dev/null) && case $__p in /*) ln -sf "$__p" "$T/sysbin/$__b" ;; esac
   :
 done

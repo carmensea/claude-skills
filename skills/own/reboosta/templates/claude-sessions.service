@@ -1,0 +1,12 @@
+[Unit]
+Description=Restore Claude Remote Control sessions
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/sleep 30
+ExecStart=%h/bin/restore-claude-sessions
+RemainAfterExit=yes
+
+[Install]
+WantedBy=default.target
