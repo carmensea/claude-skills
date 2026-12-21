@@ -23,7 +23,15 @@ snapshot() {
   echo "## files"
   for f in .claude/settings.json .bashrc .bash_profile .profile .zshrc .tmux.conf .gitconfig \
            .config/claude-skills/allowed_signers .config/claude-skills/config .config/claude-skills/projects \
-           .local/state/claude-sessions/registry.json; do echo "$f $(h "$HOME/$f")"; done
+           .local/state/claude-sessions/registry.json .config/claude-sessions/sessions.tsv; do echo "$f $(h "$HOME/$f")"; done
+  for dir in paused state history; do
+    echo "## recovery $dir"
+    if [ -d "$HOME/.config/claude-sessions/$dir" ]; then
+      for f in "$HOME/.config/claude-sessions/$dir"/*; do
+        [ ! -f "$f" ] || echo "${f##*/} $(h "$f")"
+      done | sort
+    fi
+  done
   echo "## links"; links "$HOME/.claude/skills"; links "$HOME/.local/bin"
   echo "## checkout"; git -C "$repo" config --local --list 2>/dev/null | sort; git -C "$repo" rev-parse HEAD 2>/dev/null
   echo "## timer"

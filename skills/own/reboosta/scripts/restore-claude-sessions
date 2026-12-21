@@ -6,42 +6,47 @@ CONFIG="$BASE/sessions.tsv"
 CLAUDE="$HOME/.local/bin/claude"
 NAME_RE='^[A-Za-z0-9._-]{1,40}$'
 UUID_RE='^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$'
-ROW_RE='^([^|]+)\|([^|]+)\|([^|]+)$'
+ROW_RE='^([^|]+)\|([^|]+)\|([^|]+)(\|(tmux|bg))?$'
+agents_script="$(dirname "${BASH_SOURCE[0]}")/agents.py"
+[[ -f $agents_script ]] || agents_script="$(dirname "${BASH_SOURCE[0]}")/reboosta-agents.py"
+agents() { python3 -I "$agents_script" "$@"; }
+gas_row() { agents gas "$1" "$2"; }
+session_health() { agents health "$CLAUDE" "$@"; }
+save_registry() { agents save; }
 
 # tmux replaces periods in session names with underscores.
 tmux_name() { printf '%s\n' "${1//./_}"; }
 
 parse_row() {
     [[ $1 =~ $ROW_RE ]] || return 1
-    name=${BASH_REMATCH[1]} directory=${BASH_REMATCH[2]} session_id=${BASH_REMATCH[3]}
+    name=${BASH_REMATCH[1]} directory=${BASH_REMATCH[2]} session_id=${BASH_REMATCH[3]} mode=${BASH_REMATCH[5]:-tmux}
     [[ $name =~ $NAME_RE && $name != . && $name != .. && $session_id =~ $UUID_RE && $directory = /* ]]
 }
 
-session_state() {
-    local target panes
-    target="=$(tmux_name "$1")"
-    if [[ -f "$BASE/paused/$1" ]]; then
-        echo paused
-    elif ! tmux has-session -t "$target" 2>/dev/null; then
-        echo missing
-    else
-        panes=$(tmux list-panes -s -t "$target" -F '#{pane_current_command}' 2>/dev/null) || panes=
-        if grep -qx claude <<<"$panes"; then echo healthy; else echo no-claude; fi
-    fi
-}
-
 restore_sessions() (
-    local line name directory session_id
+    local line name directory session_id mode state axes
+    local dry=no target= force=no
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --dry-run) dry=yes ;;
+            --force) force=yes ;;
+            *)
+                if [[ -n $target || ! $1 =~ $NAME_RE || $1 = . || $1 = .. ]]; then
+                    echo "Invalid or unexpected restore argument: $1" >&2
+                    return 2
+                fi
+                target=$1 ;;
+        esac
+        shift
+    done
+    if [[ $force = yes && -z $target ]]; then
+        echo "Restore --force requires a registration name" >&2
+        return 2
+    fi
     [[ -f $CONFIG ]] || return 0
-    # Dry runs only read the registry. A real restore shares its lock with registry edits.
-    # reboosta.lock, not the old restore.lock: the first restore script let the tmux server inherit
-    # restore.lock, which then stayed held for the server's lifetime and silently disabled the watchdog.
-    # tmux new-session below closes fd 9 (9>&-) so this cannot happen again.
-    if [[ ${1:-} != --dry-run ]]; then
+    # Launches must not inherit fd 9, or the server can hold the watchdog lock indefinitely.
+    if [[ $dry = no ]]; then
         exec 9>>"$BASE/reboosta.lock"
-        flock -n 9 || return 0
-    elif [[ -f $BASE/reboosta.lock ]]; then
-        exec 9<"$BASE/reboosta.lock"
         flock -n 9 || return 0
     fi
     while IFS= read -r line || [[ -n $line ]]; do
@@ -50,16 +55,34 @@ restore_sessions() (
             echo "Warning: invalid registry row" >&2
             continue
         fi
-        case $(session_state "$name") in
-            paused) echo "Paused: $name"; continue ;;
-            healthy) echo "Healthy: $name"; continue ;;
-            no-claude) echo "Warning: $name exists but Claude is not running"; continue ;;
-        esac
+        [[ -z $target || $name = "$target" ]] || continue
+        if gas_row "$name" "$directory"; then
+            echo "Warning: skipping Gas City registration $name" >&2
+            continue
+        fi
+        if [[ $force = yes && $dry = no ]]; then rm -f "$BASE/state/$name.json"; fi
+        if [[ -f $BASE/paused/$name ]]; then
+            echo "Paused: $name"
+            continue
+        fi
+        if [[ $mode = bg ]]; then
+            agents restore-bg "$CLAUDE" "$name" "$directory" "$session_id" "$dry" </dev/null
+            continue
+        fi
         if [[ ! -d $directory ]]; then
             echo "Missing directory: $directory" >&2
             continue
         fi
-        if [[ ${1:-} == --dry-run ]]; then
+        axes=$(session_health "$name" "$directory" "$session_id" "$mode")
+        state=${axes%%$'\t'*}
+        case $state in
+            paused) echo "Paused: $name"; continue ;;
+            healthy|busy|waiting) echo "Healthy: $name"; continue ;;
+            no-conversation) echo "Warning: $name exists but has no conversation"; continue ;;
+            unknown|drifted) echo "Warning: $name health is $state"; continue ;;
+            no-claude) echo "Warning: $name exists but Claude is not running"; continue ;;
+        esac
+        if [[ $dry = yes ]]; then
             echo "Would restore: $name"
             continue
         fi
@@ -74,7 +97,10 @@ restore_sessions() (
 # Restore always uses the default server, even when invoked inside nested tmux.
 unset TMUX
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
-    [[ $# = 0 || ( $# = 1 && $1 = --dry-run ) ]] || exit 2
+    if [[ $# != 0 && ( $# != 1 || $1 != --dry-run ) ]]; then
+        echo "Usage: restore-claude-sessions [--dry-run]" >&2
+        exit 2
+    fi
     export PATH="$HOME/.local/bin:$PATH"
-    restore_sessions "$@"
+    restore_sessions ${1+"$@"}
 fi
