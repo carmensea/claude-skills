@@ -351,6 +351,16 @@ check "respawn verification clears pending state" python3 -I -c \
 check "respawn verification preserves the registry" cmp -s "$config" "$T/before-respawn"
 "$R" resume native
 rm -f "$T/launched-bg" "$T/bg-attempts"
+# Under a systemd service the launch must get its own scope, or it dies with the service.
+mkdir -p "$T/scope-bin"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" > "$TEST_ROOT/scope-args"\nwhile [[ $1 = --* ]]; do shift; done\nexec "$@"\n' > "$T/scope-bin/systemd-run"
+chmod +x "$T/scope-bin/systemd-run"
+fixture "$dormant"
+INVOCATION_ID=test PATH="$T/scope-bin:$PATH" "$R" restore native
+check "restore under systemd uses its own scope" bash -c '[[ $(head -4 "$1" | tr "\n" " ") = "--user --scope --quiet --collect " ]]' bash "$T/scope-args"
+check "scoped restore still respawns" cmp -s "$T/expected-respawn" "$T/launched-bg"
+"$R" resume native
+rm -f "$T/launched-bg" "$T/bg-attempts"
 
 printf '%s\n' "$project" --bg --resume "$id1" --remote-control native > "$T/expected-bg"
 for fallback in \

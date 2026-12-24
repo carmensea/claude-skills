@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -338,6 +339,10 @@ def restore_bg(claude, name, cwd, session_id, dry):
                 and re.fullmatch(r"[0-9a-f]{8}", short_id)):
             args = [claude, "respawn", short_id]
             break
+    # A systemd service kills everything left in its cgroup when it ends, including the
+    # background daemon that this launch starts. Give the launch a scope of its own.
+    if os.environ.get("INVOCATION_ID") and shutil.which("systemd-run"):
+        args = ["systemd-run", "--user", "--scope", "--quiet", "--collect"] + args
     print("Restoring: " + name, flush=True)
     state = {"attempts": attempts + [now], "pending": {"launched": now, "old_id": session_id}}
     atomic(state_path(name), json.dumps(state).encode())
