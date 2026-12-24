@@ -30,6 +30,7 @@ Plain bash and Python 3, no dependencies beyond git, tmux and the Claude CLI. Ru
 | `sessions` | List, attach, resume, fork, close and restore conversations (`claude-sessions`). |
 | `reboosta` | Boot and crash recovery for registered per-project Remote Control sessions. |
 | `/move-chat` | Move the current conversation into the shared tmux session. |
+| `ada-compliance` | Accessibility by default (WCAG 2.2 AA) for anything people see or operate: how to build to it and how to prove it. |
 | `skill-sync` | Sync status, troubleshooting, publishing a new skill. |
 | `/status-report` | A running status page with numbered questions for the user. |
 | `/build-order` | Turn a plan into dependency-aware tickets, waves and a critical path. |
@@ -61,6 +62,7 @@ Plain bash and Python 3, no dependencies beyond git, tmux and the Claude CLI. Ru
 | `/status-report [project]` | a status page since the last report, with numbered questions |
 | `/build-order <plan or feature>` | tickets, dependency waves and a critical path |
 | `/research-spike <idea>` | scope, research and plan large work before building |
+| `/ada-compliance [audit\|fix <url or path>]` | check or fix accessibility; also applies on its own to interface work |
 | "sync my skills" | the `skill-sync` skill: status, troubleshooting, publishing a skill |
 
 **Sessions** (`claude-sessions`, in a terminal)
