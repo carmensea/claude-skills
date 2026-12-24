@@ -34,9 +34,12 @@ case ${1:-} in
         if [[ -f $TEST_ROOT/agents-delay ]]; then sleep 0.2; fi
         [[ -f $TEST_ROOT/agents ]] || exit 1
         cat "$TEST_ROOT/agents"
+        if [[ -f $TEST_ROOT/agents-on-recheck ]]; then
+            mv "$TEST_ROOT/agents-on-recheck" "$TEST_ROOT/agents"
+        fi
         exit ;;
     --version) echo "2.1.353"; exit ;;
-    --bg)
+    --bg|respawn)
         { pwd; printf '%s\n' "$@"; } > "$TEST_ROOT/launched-bg"
         echo launch >> "$TEST_ROOT/bg-attempts"
         if [[ -f $TEST_ROOT/agents-after-launch ]]; then
@@ -90,6 +93,10 @@ contains() { [[ $1 = *"$2"* ]]; }
 matches() { grep -Eq -- "$2" <<<"$1"; }
 absent() { [[ ! -e $1 ]]; }
 rejects() { ! "$R" "$@" > "$T/rejected" 2>&1; }
+dormant_agent() {
+    printf '{"sessionId":"%s","cwd":"%s","name":"native","kind":"background","state":"blocked"%s}' \
+        "$1" "$2" "$3"
+}
 metadata_entry() {
     printf '{"pid":%s,"sessionId":"%s","cwd":"%s","name":"%s"}\n' "$$" "$2" "$project" "$3" > "$metadata/$1.json"
 }
@@ -218,16 +225,23 @@ if tmux new-session -d -s plain -c "$project" sleep 120 2>"$T/tmux-error"; then
     check "dashboard pane keeps its process" test "$(tmux list-panes -t =dashboard -F '#{pane_pid}')" = "$dashboard_pid"
     check "dashboard never launched a conversation" cmp -s "$T/expected" "$T/launched"
     "$R" remove dashboard
-    printf '[{"pid":%s,"sessionId":"%s","cwd":"%s","name":"alpha","kind":"interactive","status":"idle"}]\n' \
-        "$alpha_pid" "$id1" "$project" > "$T/agents"
+    printf -v alpha_agent '{"pid":%s,"sessionId":"%s","cwd":"%s","name":"alpha","kind":"interactive","status":"idle"}' \
+        "$alpha_pid" "$id1" "$project"
+    printf '[%s]\n' "$alpha_agent" > "$T/agents"
     printf 'duplicate|%s|%s|bg\n' "$project" "$id1" >> "$config"
     "$R" restore duplicate
     check "existing tmux conversation blocks background launch" absent "$T/launched-bg"
     "$R" remove duplicate
     out=$("$HOME/bin/restore-claude-sessions" 2>&1)
     check "installed restore script detects healthy Claude" contains "$out" "Healthy: alpha"
+    printf '[%s,%s]\n' "$alpha_agent" \
+        "$(dormant_agent "$id2" "$project" ',"id":"22345678"')" > "$T/agents"
+    printf 'native|%s|%s|bg\n' "$project" "$id2" >> "$config"
     out=$("$R" status)
-    check "status shows healthy" matches "$out" '^alpha +healthy .*12345678 +tmux +running +ok +unknown$'
+    check "status shows interactive healthy alongside dormant background" matches "$out" '^alpha +healthy .*12345678 +tmux +running +ok +unknown$'
+    check "status shows dormant background missing" matches "$out" '^native +missing .* bg +missing +none'
+    "$R" remove native
+    printf '[%s]\n' "$alpha_agent" > "$T/agents"
     check "status shows paused" matches "$out" '^beta +paused '
     check "status shows missing" matches "$out" '^gone +missing '
     check "status shows no-claude" matches "$out" '^plain +no-claude '
@@ -301,6 +315,56 @@ out=$(REBOOSTA_AGENTS_TIMEOUT=0.05 "$R" restore native)
 check "timed-out discovery is unknown" contains "$out" "discovery unknown"
 check "timed-out discovery never launches" absent "$T/launched-bg"
 rm "$T/agents-delay"
+without_pid=$(dormant_agent "$id1" "$project" ',"status":"idle"')
+for bad in "${without_pid/background/interactive}" \
+    "$(dormant_agent "$id1" "$project" ',"pid":0,"status":"idle"')" \
+    "$(dormant_agent "$id1" "$project" ',"pid":"x","status":"idle"')"; do
+    fixture "$bad"
+    out=$("$R" restore native)
+    check "invalid agent PID makes discovery unknown" contains "$out" "discovery unknown"
+    check "invalid agent PID never launches" absent "$T/launched-bg"
+done
+dormant=$(dormant_agent "$id1" "$project" ',"id":"64e9c9a0"')
+fixture "$(agent "$id3" "$project" foreground interactive idle),$dormant"
+out=$("$R" doctor)
+check "doctor accepts a live interactive and dormant background mix" contains "$out" "OK   agents discovery"
+out=$("$R" status)
+check "dormant background is missing with readable discovery" matches "$out" '^native +missing .* bg +missing +none'
+out=$("$R" restore native --dry-run)
+check "dormant dry run previews recovery" contains "$out" "Would restore: native"
+check "dormant dry run never launches" absent "$T/launched-bg"
+check "dormant dry run leaves state untouched" absent "$base/state/native.json"
+cp "$config" "$T/before-respawn"
+# Make the dormant entry appear only on the final discovery recheck.
+mv "$T/agents" "$T/agents-on-recheck"
+fixture
+"$R" restore native
+printf '%s\n' "$project" respawn 64e9c9a0 > "$T/expected-respawn"
+check "dormant restore respawns with exact directory and args" cmp -s "$T/expected-respawn" "$T/launched-bg"
+check "respawn records pending state" grep -Fq '"pending"' "$base/state/native.json"
+"$R" restore native
+check "pending prevents a second respawn" test "$(wc -l < "$T/bg-attempts" | tr -d ' ')" = 1
+fixture "$native"
+"$R" restore native
+check "respawn verification clears pending state" python3 -I -c \
+    'import json, sys; assert "pending" not in json.load(open(sys.argv[1]))' "$base/state/native.json"
+check "respawn verification preserves the registry" cmp -s "$config" "$T/before-respawn"
+"$R" resume native
+rm -f "$T/launched-bg" "$T/bg-attempts"
+
+printf '%s\n' "$project" --bg --resume "$id1" --remote-control native > "$T/expected-bg"
+for fallback in \
+    "$(dormant_agent "$id2" "$project" ',"id":"64e9c9a0"')" \
+    "$(dormant_agent "$id1" "$project" '')" \
+    "$(dormant_agent "$id1" "$project" ',"pid":null,"id":"64E9C9A0"')" \
+    "$(dormant_agent "$id1" "$HOME/cities/example" ',"id":"64e9c9a0"')"; do
+    fixture "$fallback"
+    "$R" restore native
+    check "ineligible dormant entry falls back to resume ($fallback)" cmp -s "$T/expected-bg" "$T/launched-bg"
+    "$R" resume native
+    rm -f "$T/launched-bg" "$T/bg-attempts"
+done
+fixture
 check "restore rejects force without a name" rejects restore --force
 check "restore explains force usage on stderr" grep -Fq 'Restore --force requires a registration name' "$T/rejected"
 check "restore rejects an invalid name" rejects restore bad/name
@@ -311,7 +375,6 @@ check "background dry run leaves state untouched" absent "$base/state/native.jso
 check "background dry run never launches" absent "$T/launched-bg"
 out=$("$HOME/bin/restore-claude-sessions")
 check "installed restore with no arguments reports the launch" contains "$out" "Restoring: native"
-printf '%s\n' "$project" --bg --resume "$id1" --remote-control native > "$T/expected-bg"
 check "installed restore launches with exact directory and args" cmp -s "$T/expected-bg" "$T/launched-bg"
 "$R" resume native
 rm -f "$T/launched-bg" "$T/bg-attempts"

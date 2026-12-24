@@ -54,6 +54,8 @@ Discovery uses `claude agents --json` to match the exact name or the tmux sessio
 
 Recovery leaves existing sessions and panes alone, including busy, waiting, idle and done background agents. It skips Gas City rows and warns about them. Background recovery launches only when discovery confirms the conversation is absent. A pending launch suppresses another launch for five minutes while the watchdog checks for the agent. A replacement ID is saved only after the new transcript proves lineage and contains all non-synthetic user and assistant UUIDs from the old transcript. Attempts are limited to three in a rolling hour. A `gave-up` registration needs `reboosta resume myapp` or `reboosta restore myapp --force` to clear that state.
 
+If the discovery recheck finds a stopped background session with the registered session ID and a valid short agent ID, recovery uses `claude respawn` to preserve the session ID and Remote Control.
+
 ## Migrate a registration to background mode
 
 Once the intended background conversation is running, preview the change, check the lineage report and apply it. Add `--id ID` when selecting a specific background session.

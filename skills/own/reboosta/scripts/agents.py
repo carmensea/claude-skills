@@ -27,7 +27,7 @@ def gas(name, cwd):
     return bool(GAS.search(name))
 
 
-def discover(claude):
+def discover(claude, dormant=None):
     try:
         timeout = float(os.environ.get("REBOOSTA_AGENTS_TIMEOUT", "20"))
         query = subprocess.Popen([claude, "agents", "--json"], stdin=subprocess.DEVNULL,
@@ -42,16 +42,25 @@ def discover(claude):
         entries = json.loads(output)
         if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
             return None
+        live, stopped = [], []
         for entry in entries:
-            if (type(entry.get("pid")) is not int or entry["pid"] <= 1
+            pid = entry.get("pid")
+            is_dormant = entry.get("kind") == "background" and pid is None
+            if ((not is_dormant and (type(pid) is not int or pid <= 1))
                     or any(not isinstance(entry.get(field), str)
-                           for field in ("cwd", "kind", "sessionId", "status"))
+                           for field in ("cwd", "kind", "sessionId"))
+                    or ((not is_dormant or "status" in entry)
+                        and not isinstance(entry.get("status"), str))
                     or entry.get("name") is not None and not isinstance(entry["name"], str)
                     or not UUID.fullmatch(entry["sessionId"])
                     or not Path(entry["cwd"]).is_absolute()
                     or entry["kind"] not in ("interactive", "background")):
                 return None
-        return [entry for entry in entries if not gas(entry.get("name") or "", entry["cwd"])]
+            if not gas(entry.get("name") or "", entry["cwd"]):
+                (stopped if is_dormant else live).append(entry)
+        if dormant is not None:
+            dormant.extend(stopped)
+        return live
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
 
@@ -315,19 +324,26 @@ def restore_bg(claude, name, cwd, session_id, dry):
         print("Missing directory: " + cwd)
         return
     # Recheck immediately before recording an attempt. The caller holds the registry lock.
-    entries = discover(claude)
+    dormant = []
+    entries = discover(claude, dormant)
     if entries is None:
         print("Warning: discovery unknown for " + name)
         return
     if any(entry["sessionId"] == session_id or same_project(entry, name, cwd) for entry in entries):
         return
+    args = [claude, "--bg", "--resume", session_id, "--remote-control", name]
+    for entry in dormant:
+        short_id = entry.get("id")
+        if (entry["sessionId"] == session_id and isinstance(short_id, str)
+                and re.fullmatch(r"[0-9a-f]{8}", short_id)):
+            args = [claude, "respawn", short_id]
+            break
     print("Restoring: " + name, flush=True)
     state = {"attempts": attempts + [now], "pending": {"launched": now, "old_id": session_id}}
     atomic(state_path(name), json.dumps(state).encode())
     try:
         timeout = float(os.environ.get("REBOOSTA_BG_LAUNCH_TIMEOUT", "60"))
-        launch = subprocess.Popen([claude, "--bg", "--resume", session_id, "--remote-control", name],
-                                  cwd=cwd, stdin=subprocess.DEVNULL)
+        launch = subprocess.Popen(args, cwd=cwd, stdin=subprocess.DEVNULL)
         if launch.wait(timeout=timeout):
             print("Failed to restore: " + name, file=sys.stderr)
     except subprocess.TimeoutExpired:
